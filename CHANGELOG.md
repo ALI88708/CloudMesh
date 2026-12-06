@@ -4,6 +4,14 @@ All notable changes to CloudMesh are documented in this file.
 
 The format follows the [SemVer](https://semver.org/) versioning scheme implemented by **MRSX PRO**.
 
+## [5.1.1] - 2026-12-07 — Integrated audit fixes
+
+### Fixed
+
+- Integrates the pass-02 and pass-03 repository audit fixes with the 5.1.0
+  load-distribution and server-health work. This is the recommended 5.1
+  artifact; the earlier v5.1.0 tag predates that integration.
+
 ## [5.1.0] - 2026-12-07 — Real load distribution
 
 ### Added
