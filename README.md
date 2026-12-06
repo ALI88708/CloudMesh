@@ -1112,7 +1112,7 @@ cloudmesh/
 
 | Component | Requirement |
 |-----------|------------|
-| Controller | Python 3.8+, SSH client |
+| Controller | Python 3.12+, SSH client |
 | Node Agent | Python 3.8+ (auto-installed) |
 | OS | Windows 10+, Linux (Ubuntu/Debian/CentOS/Arch) |
 
