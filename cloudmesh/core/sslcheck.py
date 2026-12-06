@@ -67,8 +67,12 @@ def check_all_certs(domains):
 def load_domains():
     p = os.path.join(_data_dir(), "ssl_domains.json")
     if os.path.exists(p):
-        with open(p) as f:
-            return json.load(f)
+        try:
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, list) else []
+        except (OSError, ValueError):
+            pass
     return []
 
 def save_domains(domains):

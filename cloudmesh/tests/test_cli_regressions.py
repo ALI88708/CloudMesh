@@ -91,7 +91,9 @@ def test_node_job_subcommands_reach_their_handlers(monkeypatch):
     }
     for action, (handler_name, extra) in cases.items():
         calls = []
-        monkeypatch.setattr(cloudmesh_main, handler_name, lambda args: calls.append(args))
+        monkeypatch.setattr(
+            cloudmesh_main, handler_name, lambda args, bucket=calls: bucket.append(args)
+        )
         monkeypatch.setattr(cloudmesh_main, "_load_node_keys", lambda: {})
         monkeypatch.setattr(
             sys, "argv", ["cloudmesh", "node", "job", action, *extra]

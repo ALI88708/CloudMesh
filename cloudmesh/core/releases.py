@@ -40,6 +40,8 @@ def select_lts_release(releases):
     for release in releases or []:
         if not isinstance(release, dict):
             continue
+        if release.get("draft") or release.get("prerelease"):
+            continue
         version = parse_version(release.get("tag_name", ""))
         if version is None:
             continue
@@ -52,6 +54,8 @@ def select_lts_release(releases):
 
 def _http_get(url: str) -> bytes:
     """Fetch a URL and return its bytes. This is the only network call."""
+    if not isinstance(url, str) or not url.startswith("https://"):
+        raise ReleaseError(f"Refusing non-HTTPS release URL: {url!r}")
     request = urllib.request.Request(
         url,
         headers={
@@ -60,7 +64,8 @@ def _http_get(url: str) -> bytes:
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        # nosec B310 -- URL scheme is restricted to https:// immediately above.
+        with urllib.request.urlopen(request, timeout=30) as response:  # nosec B310
             return response.read()
     except (urllib.error.URLError, OSError) as exc:
         raise ReleaseError(f"Could not reach {url}: {exc}") from exc

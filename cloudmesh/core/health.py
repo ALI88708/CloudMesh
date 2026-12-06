@@ -1,6 +1,7 @@
 """Persistent per-server health used by the scheduler's circuit breaker."""
 
 import json
+import math
 import os
 import tempfile
 import threading
@@ -33,10 +34,52 @@ class ServerHealthStore:
         if self.persistent:
             self._data = self._read()
 
+    @staticmethod
+    def _safe_int(value, default=0):
+        if isinstance(value, bool):
+            return default
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return default
+        return max(0, parsed)
+
+    @staticmethod
+    def _safe_float(value, default=0.0):
+        if isinstance(value, bool) or value is None:
+            return default
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return default
+        return parsed if math.isfinite(parsed) else default
+
+    @classmethod
+    def _normalize_entry(cls, stored):
+        if not isinstance(stored, dict):
+            stored = {}
+        raw_error = stored.get("last_error")
+        raw_latency = stored.get("last_latency_ms")
+        latency = cls._safe_float(raw_latency, default=None)
+        return {
+            "failures": cls._safe_int(stored.get("failures", 0), 0),
+            "circuit_open_until": cls._safe_float(
+                stored.get("circuit_open_until", 0), 0.0
+            ),
+            "last_error": None if raw_error is None else str(raw_error),
+            "last_latency_ms": latency,
+        }
+
     def _read(self):
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
+            if not isinstance(data, dict):
+                return {}
+            return {
+                str(name): self._normalize_entry(entry)
+                for name, entry in data.items()
+                if isinstance(name, str) and name
+            }
         except (OSError, ValueError):
             return {}
 
@@ -62,22 +105,30 @@ class ServerHealthStore:
         return time.time() if now is None else now
 
     def _entry(self, name):
-        return self._data.setdefault(
-            name,
-            {
-                "failures": 0,
-                "circuit_open_until": 0,
-                "last_error": None,
-                "last_latency_ms": None,
-            },
-        )
+        existing = self._data.get(name)
+        if not isinstance(existing, dict):
+            normalized = self._normalize_entry(existing)
+            self._data[name] = normalized
+            return normalized
+        normalized = self._normalize_entry(existing)
+        existing.update(normalized)
+        return existing
+
+    def remove(self, name):
+        """Delete health state for a removed server."""
+        with self._lock:
+            if name not in self._data:
+                return False
+            del self._data[name]
+            self._write()
+            return True
 
     def record_failure(self, name, error, latency=None, now=None, threshold=3, cooldown=60):
         """Record one failed execution and open the circuit at the threshold."""
         current = self._now(now)
         with self._lock:
             entry = self._entry(name)
-            entry["failures"] = int(entry.get("failures", 0)) + 1
+            entry["failures"] = entry["failures"] + 1
             entry["last_error"] = str(error)
             if latency is not None:
                 entry["last_latency_ms"] = round(latency * 1000, 1)
@@ -101,8 +152,8 @@ class ServerHealthStore:
         """Return whether a server may receive new work right now."""
         current = self._now(now)
         with self._lock:
-            entry = self._data.get(name) or {}
-            return entry.get("circuit_open_until", 0) <= current
+            entry = self._normalize_entry(self._data.get(name))
+            return entry["circuit_open_until"] <= current
 
     def snapshot(self, now=None):
         """Return a copy of all health entries with computed circuit state."""
@@ -110,8 +161,10 @@ class ServerHealthStore:
         with self._lock:
             result = {}
             for name, stored in self._data.items():
-                entry = dict(stored)
-                opens_at = entry.get("circuit_open_until", 0)
+                if not isinstance(name, str) or not name:
+                    continue
+                entry = self._normalize_entry(stored)
+                opens_at = entry["circuit_open_until"]
                 if opens_at > current:
                     entry["state"] = "open"
                 elif opens_at:

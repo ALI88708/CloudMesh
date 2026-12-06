@@ -148,6 +148,8 @@ class CommandLog:
             self.last_log_error = None
 
     def get_recent(self, limit=50):
+        if limit <= 0:
+            return []
         return self._entries[-limit:]
 
     def search(self, keyword):

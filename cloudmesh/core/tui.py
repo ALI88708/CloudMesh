@@ -126,8 +126,11 @@ class InteractiveTUI:
         except ValueError:
             console.print("[red]Please enter a valid number[/]")
             return
-        tasks = [f"task_{i+1}" for i in range(n)]
+        tasks = [f"task_{i+1}" for i in range(max(0, n))]
         plan = self.scheduler.get_distribution_plan(tasks)
+        if not plan:
+            console.print("[dim]No devices configured.[/]")
+            return
         table = Table(title="Distribution Plan", box=box.ROUNDED)
         table.add_column("Device", style="bold")
         table.add_column("Tasks")
@@ -292,10 +295,10 @@ class InteractiveTUI:
         from .alerts import AlertManager
         from .advanced import NotifyManager
         alert_mgr = AlertManager(self.monitor, notifier=NotifyManager())
-        print("  [bold]1[/] List alert rules")
-        print("  [bold]2[/] Check alerts now")
-        print("  [bold]3[/] Show alert history")
-        print("  [bold]4[/] Add alert rule (name,metric,threshold[,node][,severity][,cooldown])")
+        console.print("  [bold]1[/] List alert rules")
+        console.print("  [bold]2[/] Check alerts now")
+        console.print("  [bold]3[/] Show alert history")
+        console.print("  [bold]4[/] Add alert rule (name,metric,threshold[,node][,severity][,cooldown])")
         ch = Prompt.ask("Choice", choices=["1","2","3","4"])
         if ch == "1":
             rules = alert_mgr.list_rules()
@@ -334,7 +337,11 @@ class InteractiveTUI:
                 return
             server = parts[3] if len(parts) > 3 and parts[3] else None
             severity = parts[4] if len(parts) > 4 and parts[4] else "warning"
-            cooldown = int(parts[5]) if len(parts) > 5 and parts[5] else 300
+            try:
+                cooldown = int(parts[5]) if len(parts) > 5 and parts[5] else 300
+            except ValueError:
+                console.print("[red]Cooldown must be an integer number of seconds[/]")
+                return
             alert_mgr.add_rule(parts[0], parts[1], threshold, server=server,
                                severity=severity, cooldown=cooldown)
             console.print(f"[green]Alert '{parts[0]}' added.[/]")

@@ -17,14 +17,29 @@ def _webhooks_file():
 def _load_webhooks():
     p = _webhooks_file()
     if os.path.exists(p):
-        with open(p) as f:
-            return json.load(f)
+        try:
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                if not isinstance(data.get("webhooks"), list):
+                    data["webhooks"] = []
+                if not isinstance(data.get("log"), list):
+                    data["log"] = []
+                return data
+        except (OSError, ValueError):
+            pass
     return {"webhooks": [], "log": []}
 
 def _save_webhooks(data):
     os.makedirs(_data_dir(), exist_ok=True)
-    with open(_webhooks_file(), "w") as f:
+    path = _webhooks_file()
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
 def _valid_webhook_url(url):
     if not isinstance(url, str) or url.startswith("-") or any(ch in url for ch in ("\n", "\r", "\x00")):
@@ -75,7 +90,10 @@ def _deliver_webhook(wh, message, event_type, data):
             chat_id = wh.get("chat_id") or ""
             if not chat_id:
                 return {"webhook": wh["name"], "status": "failed: chat_id required for Telegram"}
-            cmd = ["curl", "-s", "-f", "-X", "POST", "-d", f"chat_id={chat_id}&text=CloudMesh [{event_type}]: {message}", "--", f"{url}/sendMessage"]
+            form = urllib.parse.urlencode(
+                {"chat_id": str(chat_id), "text": f"CloudMesh [{event_type}]: {message}"}
+            )
+            cmd = ["curl", "-s", "-f", "-X", "POST", "-d", form, "--", f"{url.rstrip('/')}/sendMessage"]
         else:
             payload = json.dumps({"event": event_type, "message": message, "source": "cloudmesh", "time": time.strftime("%Y-%m-%d %H:%M:%S")})
             cmd = ["curl", "-s", "-f", "-X", "POST", "-H", "Content-Type: application/json", "-d", payload, "--", url]
@@ -120,6 +138,8 @@ def test_webhook(name):
     return sent
 
 def webhook_log(limit=20):
+    if limit <= 0:
+        return []
     data = _load_webhooks()
     return data.get("log", [])[-limit:]
 

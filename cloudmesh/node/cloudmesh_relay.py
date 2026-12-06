@@ -689,6 +689,7 @@ class RelayServer:
         tls_sock = None
         try:
             if not self._limiter.check(ip):
+                state["released"] = True
                 return
             client.settimeout(10.0)
             try:
@@ -1137,7 +1138,8 @@ def admin_request(
 def init_relay(
     config_path,
     url=None,
-    bind="0.0.0.0",
+    # Public-facing relay listener default; every client handshake is HMAC-gated.
+    bind="0.0.0.0",  # nosec B104
     port=DEFAULT_RELAY_PORT,
     tls_cert=None,
     tls_key=None,
@@ -1246,7 +1248,8 @@ def main(argv=None):
     )
     init_p.add_argument("--config", default="relay.json")
     init_p.add_argument("--url", default=None)
-    init_p.add_argument("--bind", default="0.0.0.0")
+    # Public-facing relay listener default; every client handshake is HMAC-gated.
+    init_p.add_argument("--bind", default="0.0.0.0")  # nosec B104
     init_p.add_argument("--port", type=int, default=DEFAULT_RELAY_PORT)
     init_p.add_argument("--tls-cert", default=None)
     init_p.add_argument("--tls-key", default=None)

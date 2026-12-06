@@ -29,11 +29,20 @@ class TaskScheduler:
         self._rotation = 0
 
     def get_distribution_plan(self, tasks, server_names=None):
+        if not tasks:
+            return {}
         if server_names is None:
             server_names = self.server_mgr.list_servers()
+        healthy_servers = [
+            name
+            for name in dict.fromkeys(server_names or [])
+            if self.health.is_available(name)
+        ]
+        if not healthy_servers:
+            return {}
 
         all_metrics = {}
-        for name in server_names:
+        for name in healthy_servers:
             try:
                 metrics = self.monitor.get_all_metrics(name)
                 weight = self.monitor.calculate_weight(metrics)
@@ -100,8 +109,11 @@ class TaskScheduler:
         names = list(dict.fromkeys(server_names))
         if not names:
             return [], {}
+        available = [name for name in names if self.health.is_available(name)]
+        if not available:
+            return [], {}
         weights = {}
-        for name in names:
+        for name in available:
             try:
                 weights[name] = self.monitor.calculate_weight(
                     self.monitor.get_all_metrics(name)
@@ -112,30 +124,33 @@ class TaskScheduler:
             offset = self._rotation
             self._rotation += 1
             active = dict(self._active)
-        available = [name for name in names if self.health.is_available(name)]
+        order = {name: idx for idx, name in enumerate(names)}
         available.sort(
             key=lambda name: (
                 active.get(name, 0),
                 -weights[name],
-                (names.index(name) - offset) % len(names),
+                (order[name] - offset) % len(names),
             )
         )
         return available, weights
 
-    def run_on_best(self, command):
+    def run_on_best(self, command, timeout=None):
         """Run on the least-active healthy server, rotating equal choices."""
         candidates, weights = self._candidates(self.server_mgr.list_servers())
         if not candidates:
             return {"success": False, "error": "No healthy servers available"}
         name = candidates[0]
-        result = self._execute_on(name, command, None)
-        return {
+        result = self._execute_on(name, command, timeout)
+        response = {
             "success": result["success"],
             "server": name,
             "weight": weights[name],
             "output": result["output"],
             "error": result["error"],
         }
+        if "timed_out" in result:
+            response["timed_out"] = result["timed_out"]
+        return response
 
     def distribute_command(
         self,
@@ -287,9 +302,16 @@ class TaskScheduler:
             server_names = self.server_mgr.list_servers()
         if not server_names:
             return {"unassigned": file_list}
+        healthy_servers = [
+            name
+            for name in dict.fromkeys(server_names)
+            if self.health.is_available(name)
+        ]
+        if not healthy_servers:
+            return {"unassigned": list(file_list)}
 
         all_metrics = {}
-        for name in server_names:
+        for name in healthy_servers:
             try:
                 metrics = self.monitor.get_all_metrics(name)
                 weight = self.monitor.calculate_weight(metrics)
@@ -334,17 +356,24 @@ class TaskScheduler:
 
         return plan
 
-    def run_on_best_with_failover(self, command, max_retries=2):
+    def run_on_best_with_failover(self, command, max_retries=2, timeout=None):
         """Try healthy targets in load order until one confirms success."""
         candidates, _ = self._candidates(self.server_mgr.list_servers())
         if not candidates:
             return {"success": False, "error": "No healthy servers available", "attempts": 0}
 
+        retries = max(0, int(max_retries))
         last_error = "All attempts failed"
+        last_server = candidates[0]
         attempts = 0
-        for name in candidates[: max_retries + 1]:
+        for name in candidates:
+            if attempts >= retries + 1:
+                break
+            result = self._execute_on(name, command, timeout)
+            if result.get("skipped"):
+                continue
             attempts += 1
-            result = self._execute_on(name, command, None)
+            last_server = name
             if result["success"]:
                 return {
                     "success": True,
@@ -354,9 +383,12 @@ class TaskScheduler:
                 }
             last_error = result["error"] or last_error
 
+        if attempts == 0:
+            return {"success": False, "error": "No healthy servers available", "attempts": 0}
+
         return {
             "success": False,
-            "server": name,
+            "server": last_server,
             "error": last_error,
             "attempts": attempts,
         }

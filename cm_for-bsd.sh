@@ -191,6 +191,19 @@ ensure_pip() {
 # to pip has to CONTAIN the cloudmesh/ package. PROJECT_DIR is that root.
 stage_payload() {
     SRC_ROOT="$1"
+    if [ ! -f "$SRC_ROOT/pyproject.toml" ]; then
+        fail "pyproject.toml missing from $SRC_ROOT; cannot build an installable project"
+        return 1
+    fi
+    STAGE_BACKUP=""
+    if [ -d "$CLOUDMESH_DIR" ]; then
+        STAGE_BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/cloudmesh_backup.XXXXXX")"
+        for f in .node_keys.json .secret.key cloudmesh.db config.json .relays.json .node_relay.json .server_health.json .node_drain.json .panic_pending.json; do
+            if [ -f "$CLOUDMESH_DIR/$f" ]; then
+                cp -p "$CLOUDMESH_DIR/$f" "$STAGE_BACKUP/"
+            fi
+        done
+    fi
     rm -rf "$PROJECT_DIR"
     mkdir -p "$PROJECT_DIR"
     cp -r "$SRC_ROOT/cloudmesh" "$PROJECT_DIR/cloudmesh"
@@ -199,9 +212,13 @@ stage_payload() {
             cp "$SRC_ROOT/$extra" "$PROJECT_DIR/"
         fi
     done
-    if [ ! -f "$PROJECT_DIR/pyproject.toml" ]; then
-        fail "pyproject.toml missing from $SRC_ROOT; cannot build an installable project"
-        return 1
+    if [ -n "$STAGE_BACKUP" ] && [ -d "$STAGE_BACKUP" ]; then
+        for f in .node_keys.json .secret.key cloudmesh.db config.json .relays.json .node_relay.json .server_health.json .node_drain.json .panic_pending.json; do
+            if [ -f "$STAGE_BACKUP/$f" ]; then
+                cp -p "$STAGE_BACKUP/$f" "$CLOUDMESH_DIR/" 2>/dev/null || true
+            fi
+        done
+        rm -rf "$STAGE_BACKUP"
     fi
     return 0
 }

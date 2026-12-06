@@ -96,8 +96,14 @@ class IPBlacklister:
 
     def _save_bans(self):
         os.makedirs(_data_dir(), exist_ok=True)
-        with open(self._bans_file(), "w") as f:
+        path = self._bans_file()
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(self._bans, f, indent=2)
+        if os.name != "nt":
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
 
     def record_failure(self, ip):
         with self._lock:
@@ -154,6 +160,25 @@ class PacketValidator:
     MAX_JSON_DEPTH = 5
 
     @staticmethod
+    def _exceeds_depth(node, max_depth):
+        stack = [(node, 1)]
+        while stack:
+            current, depth = stack.pop()
+            if isinstance(current, dict):
+                if depth > max_depth:
+                    return True
+                for val in current.values():
+                    if isinstance(val, (dict, list)):
+                        stack.append((val, depth + 1))
+            elif isinstance(current, list):
+                if depth > max_depth:
+                    return True
+                for val in current:
+                    if isinstance(val, (dict, list)):
+                        stack.append((val, depth + 1))
+        return False
+
+    @staticmethod
     def validate(data):
         if len(data) > PacketValidator.MAX_PACKET_SIZE:
             return False, "Packet too large"
@@ -165,6 +190,8 @@ class PacketValidator:
             return False, "Invalid JSON"
         if not isinstance(parsed, dict):
             return False, "JSON must be object"
+        if PacketValidator._exceeds_depth(parsed, PacketValidator.MAX_JSON_DEPTH):
+            return False, "JSON nesting too deep"
         if "action" not in parsed:
             return False, "Missing action field"
         if len(json.dumps(parsed)) > PacketValidator.MAX_PACKET_SIZE:
@@ -182,6 +209,8 @@ class SlowlorisGuard:
             data = sock.recv(4)
             if not data:
                 return False, "No data received"
+            if len(data) < 4:
+                return False, "Incomplete header"
             length = int.from_bytes(data, "big")
             if length > 50 * 1024 * 1024:
                 return False, f"Header claims {length} bytes — too large"

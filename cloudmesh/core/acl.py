@@ -1,3 +1,4 @@
+import hmac as _hmac
 import json, os, secrets, time
 
 _HAS_BCRYPT = False
@@ -32,12 +33,28 @@ def _acl_file():
     return os.path.join(_data_dir(), "acl.json")
 
 
+def _default_acl():
+    return {
+        "users": {},
+        "roles": {"admin": ["*"], "viewer": ["monitor", "ping", "list", "info"]},
+    }
+
+
 def _load_acl():
     p = _acl_file()
     if os.path.exists(p):
-        with open(p) as f:
-            return json.load(f)
-    return {"users": {}, "roles": {"admin": ["*"], "viewer": ["monitor", "ping", "list", "info"]}}
+        try:
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                if not isinstance(data.get("users"), dict):
+                    data["users"] = {}
+                if not isinstance(data.get("roles"), dict):
+                    data["roles"] = _default_acl()["roles"]
+                return data
+        except (OSError, ValueError):
+            pass
+    return _default_acl()
 
 
 def _save_acl(data):
@@ -74,8 +91,10 @@ def _verify_password(password, stored_hash, salt):
         except Exception:
             return False
     else:
+        if not isinstance(stored_hash, str):
+            return False
         pwd_hash = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 300000).hex()
-        return pwd_hash == stored_hash
+        return _hmac.compare_digest(pwd_hash, stored_hash)
 
 
 def list_users():
@@ -156,7 +175,10 @@ def authenticate(username, password):
 def check_permission(username, command):
     acl = _load_acl()
     user = acl.get("users", {}).get(username)
-    if not user:
+    if not isinstance(user, dict) or not user.get("enabled", True):
+        return False
+    locked_until = user.get("locked_until")
+    if isinstance(locked_until, (int, float)) and time.time() < locked_until:
         return False
     role = user.get("role", "viewer")
     perms = acl.get("roles", {}).get(role, [])

@@ -887,9 +887,11 @@ def cmd_server_add(args):
 
 
 def cmd_server_remove(args):
-    security, server_mgr, *_ = init_components()
+    security, server_mgr, _, scheduler, *_ = init_components()
     try:
         server_mgr.remove_server(args.name)
+        if scheduler is not None and getattr(scheduler, "health", None) is not None:
+            scheduler.health.remove(args.name)
         console.print(f"[green]Server '{args.name}' removed.[/]")
     except ValueError as e:
         console.print(f"[red]{e}[/]")
@@ -919,7 +921,17 @@ def cmd_server_status(args):
     _, _, _, scheduler, *_ = init_components()
     snapshot = scheduler.health.snapshot()
     active = scheduler.active_load()
-    names = [args.name] if args.name else sorted(set(snapshot) | set(active))
+    srv_mgr = getattr(scheduler, "server_mgr", None)
+    configured = set(srv_mgr.list_servers()) if srv_mgr is not None else None
+    if args.name:
+        if configured is not None and args.name not in configured and active.get(args.name, 0) == 0:
+            console.print(f"[red]Server '{args.name}' not found.[/]")
+            sys.exit(1)
+        names = [args.name]
+    elif configured is not None:
+        names = sorted(configured | {n for n, count in active.items() if count > 0})
+    else:
+        names = sorted(set(snapshot) | set(active))
     if not names:
         console.print("[dim]No servers configured.[/]")
         return
@@ -1221,7 +1233,12 @@ def cmd_run(args):
     if args.best:
         if not getattr(args, "as_json", False):
             console.print("[cyan]Running on best server...[/]")
-        result = scheduler.run_on_best(args.command)
+        timeout = getattr(args, "timeout", None)
+        result = (
+            scheduler.run_on_best(args.command)
+            if timeout is None
+            else scheduler.run_on_best(args.command, timeout=timeout)
+        )
         if getattr(args, "as_json", False):
             _print_json(result)
         elif result["success"]:
@@ -1244,8 +1261,11 @@ def cmd_run(args):
 
 def cmd_plan(args):
     _, _, _, scheduler, *_ = init_components()
-    tasks = [f"task_{i+1}" for i in range(args.tasks)]
+    tasks = [f"task_{i+1}" for i in range(max(0, args.tasks))]
     plan = scheduler.get_distribution_plan(tasks)
+    if not plan:
+        console.print("[dim]No servers available for distribution plan.[/]")
+        return
     table = Table(title="Distribution Plan", box=box.ROUNDED)
     table.add_column("Server", style="bold")
     table.add_column("Tasks")
@@ -1702,7 +1722,6 @@ def cmd_node_gpu(args):
     if not names:
         console.print("[dim]No nodes configured.[/]")
         return
-    gpu_telemetry = GPUTelemetry()
     table = Table(title="GPU Status", box=box.ROUNDED)
     table.add_column("Node", style="bold")
     table.add_column("GPU")
@@ -3729,6 +3748,8 @@ def cmd_config(args):
         "secret_key": config_dir / ".secret.key",
         "relays": config_dir / ".relays.json",
         "node_relay": config_dir / ".node_relay.json",
+        "server_health": config_dir / ".server_health.json",
+        "node_drain": config_dir / ".node_drain.json",
         "groups": config_dir / "data" / "groups.json",
         "aliases": config_dir / ".aliases.json",
         "templates": config_dir / ".templates.json",
@@ -3738,14 +3759,15 @@ def cmd_config(args):
         "watchers": config_dir / "data" / "watchers.json",
         "tunnels": config_dir / "data" / "tunnels.json",
         "ssl_domains": config_dir / "data" / "ssl_domains.json",
-        "log_sources": config_dir / "data" / "log_sources.json",
+        "log_sources": config_dir / "data" / "logagg_sources.json",
         "plugins": config_dir / "data" / "plugins.json",
         "acl": config_dir / "data" / "acl.json",
         "alerts": config_dir / "alerts.json",
     }
     private_names = {
         "database", "config", "node_keys", "secret_key",
-        "relays", "node_relay", "acl", "plugins",
+        "relays", "node_relay", "server_health", "node_drain",
+        "webhooks", "acl", "plugins",
     }
 
     if args.action == "list":
@@ -5369,7 +5391,8 @@ def build_parser():
     )
     relay_init_p.add_argument("--url", default=None)
     relay_init_p.add_argument("--config", default=None)
-    relay_init_p.add_argument("--bind", default="0.0.0.0")
+    # Relay servers are public-facing ingress endpoints by design; auth is HMAC-gated.
+    relay_init_p.add_argument("--bind", default="0.0.0.0")  # nosec B104
     relay_init_p.add_argument("--port", type=int, default=DEFAULT_RELAY_PORT)
     relay_init_p.add_argument("--tls-cert", default=None)
     relay_init_p.add_argument("--tls-key", default=None)

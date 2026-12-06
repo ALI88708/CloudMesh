@@ -63,7 +63,24 @@ def warn_host_key_disabled(host):
     )
 
 
+def _validate_ssh_endpoint(label, value):
+    if (
+        not isinstance(value, str)
+        or not value
+        or value.startswith("-")
+        or any(ch.isspace() or ch == "\x00" for ch in value)
+    ):
+        raise ValueError(f"Invalid SSH {label}: {value!r}")
+
+
 def build_ssh_cmd(host, user, key, cmd=None, extra_flags=None, strict=True):
+    _validate_ssh_endpoint("host", host)
+    _validate_ssh_endpoint("user", user)
+    if key:
+        if not isinstance(key, str) or key.startswith("-") or any(
+            ch in key for ch in ("\n", "\r", "\x00")
+        ):
+            raise ValueError(f"Invalid SSH key path: {key!r}")
     ssh_cmd = ["ssh", "-o", "ConnectTimeout=5"]
     if strict:
         ssh_cmd += ["-o", "StrictHostKeyChecking=yes"]

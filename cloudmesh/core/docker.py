@@ -83,7 +83,7 @@ def docker_list(args=None):
 
     return results
 
-def docker_action(server_name, action, container=None):
+def docker_action(server_name, action, container=None, cmd="sh"):
     srv = _get_server(server_name)
     if not srv:
         return f"Server '{server_name}' not found"
@@ -116,9 +116,9 @@ def docker_action(server_name, action, container=None):
         )
         return out
     elif action == "exec" and container:
-        cmd = getattr(server_name, "cmd", "sh") if hasattr(server_name, "cmd") else "sh"
+        exec_cmd = cmd if isinstance(cmd, str) and cmd.strip() else "sh"
         out, rc = _run_ssh(
-            host, user, key, f"docker exec {shlex.quote(container)} {cmd}"
+            host, user, key, f"docker exec {shlex.quote(container)} {exec_cmd}"
         )
         return out
     elif action == "images":

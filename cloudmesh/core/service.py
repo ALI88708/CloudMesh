@@ -31,13 +31,17 @@ class ServiceMode:
 
     def start(self, interval=60):
         if self.pid_file.exists():
+            pid = None
             try:
                 pid = int(self.pid_file.read_text().strip())
                 os.kill(pid, 0)
                 print(f"Service already running (PID: {pid})")
                 return
-            except (ValueError, ProcessLookupError, PermissionError):
-                self.pid_file.unlink()
+            except PermissionError:
+                print(f"Service already running (PID: {pid})")
+                return
+            except (ValueError, ProcessLookupError, OSError):
+                self.pid_file.unlink(missing_ok=True)
 
         self.pid_file.write_text(str(os.getpid()))
         self._running = True
@@ -97,12 +101,16 @@ class ServiceMode:
         if not self.pid_file.exists():
             print("Service: STOPPED")
             return False
+        pid = None
         try:
             pid = int(self.pid_file.read_text().strip())
             os.kill(pid, 0)
             print(f"Service: RUNNING (PID: {pid})")
             return True
-        except (ValueError, ProcessLookupError, PermissionError):
+        except PermissionError:
+            print(f"Service: RUNNING (PID: {pid})")
+            return True
+        except (ValueError, ProcessLookupError, OSError):
             self.pid_file.unlink(missing_ok=True)
             print("Service: STOPPED (stale PID)")
             return False
@@ -111,6 +119,12 @@ class ServiceMode:
         if not self.log_file.exists():
             print("No logs found")
             return
-        lines = self.log_file.read_text().strip().split("\n")
+        content = self.log_file.read_text().strip()
+        if not content:
+            print("No logs found")
+            return
+        if limit <= 0:
+            return
+        lines = content.split("\n")
         for line in lines[-limit:]:
             print(line)

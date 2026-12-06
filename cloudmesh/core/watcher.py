@@ -27,8 +27,17 @@ def _watchers_file():
 def _load_watchers():
     p = _watchers_file()
     if os.path.exists(p):
-        with open(p) as f:
-            return json.load(f)
+        try:
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                if not isinstance(data.get("watchers"), list):
+                    data["watchers"] = []
+                if not isinstance(data.get("alerts"), list):
+                    data["alerts"] = []
+                return data
+        except (OSError, ValueError):
+            pass
     return {"watchers": [], "alerts": []}
 
 def _save_watchers(data):
@@ -125,5 +134,7 @@ def check_all_watchers():
     return results
 
 def watcher_alerts(limit=20):
+    if limit <= 0:
+        return []
     data = _load_watchers()
     return data.get("alerts", [])[-limit:]

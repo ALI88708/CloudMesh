@@ -34,7 +34,7 @@ def _usage_color(percent):
 def _usage_bar(percent):
     if percent is None:
         return "[white]???[/]"
-    filled = int(percent / 5)
+    filled = max(0, min(20, int(percent / 5)))
     empty = 20 - filled
     color = _usage_color(percent)
     return f"[{color}]{'█' * filled}{'░' * empty}[/] {percent}%"

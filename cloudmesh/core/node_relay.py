@@ -390,7 +390,8 @@ class ParamikoSSHRunner:
 
         client = self._connect(host, user, key, port)
         try:
-            _, stdout, stderr = client.exec_command(command, timeout=timeout)
+            # Remote SSH execution for relay provisioning; arguments are shlex-quoted by callers.
+            _, stdout, stderr = client.exec_command(command, timeout=timeout)  # nosec B601
             output = (stdout.read() + stderr.read()).decode("utf-8", "replace")
             return output, stdout.channel.recv_exit_status()
         except (paramiko.SSHException, OSError) as exc:
