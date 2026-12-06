@@ -17,9 +17,9 @@ Monitor, manage, and distribute workloads from a single terminal.
 [![Python](https://img.shields.io/badge/Python-3.12+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](License)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20BSD-blue?style=for-the-badge)](https://github.com/ALI88708/CloudMesh)
-[![Commands](https://img.shields.io/badge/Commands-301-orange?style=for-the-badge)](https://github.com/ALI88708/CloudMesh)
-[![Version](https://img.shields.io/badge/Version-5.0.0-brightgreen?style=for-the-badge)](https://github.com/ALI88708/CloudMesh/releases)
-[![Tests](https://img.shields.io/badge/Tests-1355-brightgreen?style=for-the-badge)](https://github.com/ALI88708/CloudMesh/actions)
+[![Commands](https://img.shields.io/badge/Commands-302-orange?style=for-the-badge)](https://github.com/ALI88708/CloudMesh)
+[![Version](https://img.shields.io/badge/Version-5.1.0-brightgreen?style=for-the-badge)](https://github.com/ALI88708/CloudMesh/releases)
+[![Tests](https://img.shields.io/badge/Tests-1367-brightgreen?style=for-the-badge)](https://github.com/ALI88708/CloudMesh/actions)
 [![Website](https://img.shields.io/badge/Website-GitHub%20Pages-20d7e8?style=for-the-badge)](https://ALI88708.github.io/CloudMesh/)
 [![Stars](https://img.shields.io/github/stars/ALI88708/CloudMesh?style=for-the-badge&color=yellow)](https://github.com/ALI88708/CloudMesh/stargazers)
 [![Forks](https://img.shields.io/github/forks/ALI88708/CloudMesh?style=for-the-badge&color=blue)](https://github.com/ALI88708/CloudMesh/network/members)
@@ -47,7 +47,7 @@ Monitor, manage, and distribute workloads from a single terminal.
 
 <br>
 
-**301 commands** | **Auto-discovery** | **Real-time monitoring** | **GPU telemetry** | **DDoS protection** | **Ghost Ports** | **Tripwire Keys** | **Shamir Panic** | **Remote Panic** | **Shell Completions**
+**302 commands** | **Auto-discovery** | **Real-time monitoring** | **GPU telemetry** | **DDoS protection** | **Ghost Ports** | **Tripwire Keys** | **Shamir Panic** | **Remote Panic** | **Shell Completions**
 
 </div>
 
@@ -88,7 +88,7 @@ The Releases section reads published releases from the GitHub Releases API, so r
 ### GitHub release (Recommended)
 Download [Python](https://www.python.org/) 3.12+ for Linux or Windows, then install the verified release wheel:
 ```bash
-pip install https://github.com/ALI88708/CloudMesh/releases/download/v5.0.0/cloudmesh-5.0.0-py3-none-any.whl
+pip install https://github.com/ALI88708/CloudMesh/releases/download/v5.1.0/cloudmesh-5.1.0-py3-none-any.whl
 cm --help
 ```
 
@@ -162,7 +162,7 @@ wheel. It never installs the unrelated PyPI `cloudmesh` package.
 
 ### First Steps
 ```bash
-cm --help              # Show all 301 commands
+cm --help              # Show all 302 commands
 cm status              # Quick overview of all servers/nodes
 cm interactive         # Interactive TUI menu
 cm mon --local         # Monitor this machine
@@ -276,7 +276,13 @@ CloudMesh follows [Semantic Versioning](https://semver.org/):
 
 ## Changelog - All Versions
 
-### v5.0.0 (Latest)
+### v5.1.0 (Latest)
+
+- **Real load distribution:** `cm run --best` now selects the least-active healthy server, rotates equal candidates, and no longer sends every command to the same highest-weight host.
+- **Circuit breaker and failover:** three consecutive failures open a 60-second circuit persisted in `.server_health.json`; best-server selection skips open circuits, fleet results mark them `skipped`, and failover tries the next healthy server.
+- **Server health tool:** `cm server status [-n NAME] [--json]` shows active commands, failure streaks, circuit state, latency, and the last error.
+
+### v5.0.0
 
 - **Python 3.12+:** Python 3.11 is no longer supported; CI now tests 3.12 and 3.13.
 - **SQLite-only server registry:** the legacy JSON `servers` mapping is imported once and removed. SQLite is authoritative and there is no JSON fallback or mirror.
@@ -504,6 +510,7 @@ CloudMesh follows [Semantic Versioning](https://semver.org/):
 | `cm server add -n NAME -H HOST -u USER -k KEY` | `cm add` | Add server via SSH |
 | `cm server remove -n NAME` | `cm rm` | Remove server |
 | `cm server list` | `cm ls` | List all servers |
+| `cm server status -n NAME` | - | Active load, failures, and circuit state (`--json`) |
 | `cm server test -n NAME` | `cm test` | Test connection |
 | `cm server info -n NAME` | `cm info` | Server details |
 | `cm run "cmd"` | - | Run on all servers in parallel; non-zero exit on failure |
@@ -793,6 +800,7 @@ target.
 ### Quick Status
 ```bash
 cm status       # Overview of servers, nodes, alerts
+cm server status # Active load, failures, and circuit state per server
 cm doctor       # 15-point health check
 cm doctor --fix # Safe repairs: missing data dir, corrupt state backup, key perms
 ```
@@ -989,7 +997,7 @@ curl -H "X-Api-Key: YOUR_KEY" http://127.0.0.1:8080/api/servers
 
 | Option | What it does |
 |--------|-------------|
-| **GitHub release wheel** | Install the verified `cloudmesh-5.0.0-py3-none-any.whl` from GitHub Releases |
+| **GitHub release wheel** | Install the verified `cloudmesh-5.1.0-py3-none-any.whl` from GitHub Releases |
 | **Fresh Install** | Download installer, double-click, done |
 | **BSD installer** | `sh cm_for-bsd.sh --yes` on FreeBSD, OpenBSD and NetBSD |
 | **Update** | `cm update` in a checkout, or `cm update --pip` for a verified release wheel |
@@ -1050,7 +1058,7 @@ TLS requires both `--tls-cert` and `--tls-key`; the node refuses partial TLS con
 
 ```
 cloudmesh/
-  main.py              # CLI entry point (301 commands)
+  main.py              # CLI entry point (302 commands)
   requirements.txt     # Python dependencies
   core/
     server.py          # SSH server management

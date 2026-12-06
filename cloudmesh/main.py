@@ -32,6 +32,7 @@ from cloudmesh.core.monitor import ResourceMonitor
 from cloudmesh.core.drain import DrainRegistry
 from cloudmesh.core.wait import wait_for_conditions
 from cloudmesh.core.scheduler import TaskScheduler
+from cloudmesh.core.health import ServerHealthStore
 from cloudmesh.core.dashboard import Dashboard
 from cloudmesh.core.transfer import FileTransfer
 from cloudmesh.core.history import HistoryManager
@@ -87,7 +88,7 @@ COMPLETION_COMMANDS = (
 ).split()
 
 COMPLETION_SUBCOMMANDS = {
-    "server": ("add", "remove", "list", "test", "info"),
+    "server": ("add", "remove", "list", "status", "test", "info"),
     "group": ("list", "create", "delete", "add", "remove", "run"),
     "service": ("start", "stop", "status", "logs"),
     "node": ("add", "remove", "list", "test", "info", "monitor", "exec",
@@ -145,6 +146,7 @@ COMPLETION_OPTIONS = {
                    "--port", "-p", "--key", "-k", "--password"),
     "server remove": ("--name", "-n"),
     "server test": ("--name", "-n"),
+    "server status": ("--name", "-n", "--json", "-j"),
     "server info": ("--name", "-n"),
     "queue submit": ("--timeout", "-t", "--priority", "-p", "--min-cpu-free",
                      "--min-ram-free", "--min-disk-free", "--cpu-claim",
@@ -839,7 +841,8 @@ def init_components():
     storage = StorageManager(security.base_dir)
     server_mgr = ServerManager(security, storage)
     monitor = ResourceMonitor(server_mgr)
-    scheduler = TaskScheduler(server_mgr, monitor)
+    health = ServerHealthStore(security.base_dir)
+    scheduler = TaskScheduler(server_mgr, monitor, health_store=health)
     dashboard = Dashboard(scheduler)
     transfer = FileTransfer(server_mgr)
     history = HistoryManager(monitor)
@@ -889,6 +892,52 @@ def cmd_server_list(args):
     for name in servers:
         info = server_mgr.get_server_info(name)
         table.add_row(name, info["host"], info["user"], str(info.get("port", 22)), info.get("status", "unknown"))
+    console.print(table)
+
+
+def cmd_server_status(args):
+    """Show active load, failure streaks, and circuit state per server."""
+    _, _, _, scheduler, *_ = init_components()
+    snapshot = scheduler.health.snapshot()
+    active = scheduler.active_load()
+    names = [args.name] if args.name else sorted(set(snapshot) | set(active))
+    if not names:
+        console.print("[dim]No servers configured.[/]")
+        return
+
+    payload = {}
+    for name in names:
+        entry = dict(snapshot.get(name, {}))
+        entry.setdefault("failures", 0)
+        entry.setdefault("state", "closed")
+        entry.setdefault("last_error", None)
+        entry.setdefault("last_latency_ms", None)
+        entry["active"] = active.get(name, 0)
+        payload[name] = entry
+
+    if getattr(args, "as_json", False):
+        _print_json(payload)
+        return
+
+    table = Table(title="Server Health & Load", box=box.ROUNDED)
+    table.add_column("Name", style="bold")
+    table.add_column("Active")
+    table.add_column("Failures")
+    table.add_column("Circuit")
+    table.add_column("Latency")
+    table.add_column("Last error")
+    for name, entry in payload.items():
+        state = entry["state"]
+        color = "green" if state == "closed" else "yellow" if state == "half-open" else "red"
+        latency = entry["last_latency_ms"]
+        table.add_row(
+            name,
+            str(entry["active"]),
+            str(entry["failures"]),
+            f"[{color}]{state}[/]",
+            f"{latency:.1f} ms" if latency is not None else "-",
+            (entry["last_error"] or "-")[:80],
+        )
     console.print(table)
 
 
@@ -4946,6 +4995,9 @@ def build_parser():
     rm_p = srv_sub.add_parser("remove", help="Remove server/device")
     rm_p.add_argument("--name", "-n", required=True)
     srv_sub.add_parser("list", help="List all connected nodes")
+    status_p = srv_sub.add_parser("status", help="Show server health and active load")
+    status_p.add_argument("--name", "-n")
+    status_p.add_argument("--json", "-j", action="store_true", dest="as_json")
     test_p = srv_sub.add_parser("test", help="Test connection")
     test_p.add_argument("--name", "-n", required=True)
     info_p = srv_sub.add_parser("info", help="Show node details")
@@ -5983,6 +6035,7 @@ def main():
         "server": lambda: {
             "add": cmd_server_add, "remove": cmd_server_remove,
             "list": cmd_server_list, "test": cmd_server_test,
+            "status": cmd_server_status,
             "info": cmd_node_info,
         }.get(args.action, lambda _a: help_parsers["server"].print_help())(args),
         "node": lambda: {

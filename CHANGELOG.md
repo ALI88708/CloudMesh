@@ -4,6 +4,24 @@ All notable changes to CloudMesh are documented in this file.
 
 The format follows the [SemVer](https://semver.org/) versioning scheme implemented by **MRSX PRO**.
 
+## [5.1.0] - 2026-12-07 — Real load distribution
+
+### Added
+
+- `cm server status [-n NAME] [--json]` reports active commands, consecutive
+  failures, circuit state, last latency, and the last error per server.
+- Persistent `.server_health.json` circuit breaker: three consecutive failures
+  open a 60-second circuit, and a confirmed success resets the streak.
+
+### Changed
+
+- Best-server selection now uses least-active placement with resource weight
+  as a tiebreaker and round-robin rotation for equal candidates, instead of
+  always choosing the same highest-weight server.
+- Open circuits are skipped by best-server selection and failover. Fleet
+  results mark them `skipped` without contacting the target, and failover
+  tries the next healthy server instead of retrying the same host.
+
 ## [5.0.0] - 2026-11-25 — SQLite registry and secure node defaults
 
 ### Changed (breaking)
