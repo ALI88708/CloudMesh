@@ -1,12 +1,32 @@
 import socket
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+try:
+    from cloudmesh.core.health import ServerHealthStore
+except ImportError:  # `cd cloudmesh && pytest tests`
+    from core.health import ServerHealthStore
 
 
 class TaskScheduler:
-    def __init__(self, server_manager, resource_monitor):
+    def __init__(
+        self,
+        server_manager,
+        resource_monitor,
+        health_store=None,
+        failure_threshold=3,
+        circuit_cooldown=60,
+    ):
         self.server_mgr = server_manager
         self.monitor = resource_monitor
+        self.health = health_store or ServerHealthStore()
+        self.failure_threshold = failure_threshold
+        self.circuit_cooldown = circuit_cooldown
         self._tasks = {}
+        self._active = {}
+        self._active_lock = threading.Lock()
+        self._rotation = 0
 
     def get_distribution_plan(self, tasks, server_names=None):
         if server_names is None:
@@ -58,21 +78,64 @@ class TaskScheduler:
 
         return plan
 
+    def _reserve(self, name):
+        """Mark one command as active before selecting another target."""
+        with self._active_lock:
+            self._active[name] = self._active.get(name, 0) + 1
+
+    def _release(self, name):
+        """Release one active command slot, never going below zero."""
+        with self._active_lock:
+            remaining = self._active.get(name, 0) - 1
+            self._active[name] = max(0, remaining)
+
+    def active_load(self):
+        """Return the number of commands currently executing per server."""
+        with self._active_lock:
+            names = set(self._active) | set(self.server_mgr.list_servers())
+            return {name: self._active.get(name, 0) for name in names}
+
+    def _candidates(self, server_names):
+        """Sort healthy targets by active load, then weight, then rotation."""
+        names = list(dict.fromkeys(server_names))
+        if not names:
+            return [], {}
+        weights = {}
+        for name in names:
+            try:
+                weights[name] = self.monitor.calculate_weight(
+                    self.monitor.get_all_metrics(name)
+                )
+            except Exception:
+                weights[name] = 0
+        with self._active_lock:
+            offset = self._rotation
+            self._rotation += 1
+            active = dict(self._active)
+        available = [name for name in names if self.health.is_available(name)]
+        available.sort(
+            key=lambda name: (
+                active.get(name, 0),
+                -weights[name],
+                (names.index(name) - offset) % len(names),
+            )
+        )
+        return available, weights
+
     def run_on_best(self, command):
-        best_name, best_weight = self.monitor.get_best_server(self.server_mgr.list_servers())
-        if best_name is None:
-            return {"success": False, "error": "No servers available"}
-        try:
-            result = self.server_mgr.execute(best_name, command)
-            return {
-                "success": result["exit_code"] == 0,
-                "server": best_name,
-                "weight": best_weight,
-                "output": result["stdout"],
-                "error": result["stderr"] if result["exit_code"] != 0 else None,
-            }
-        except Exception as e:
-            return {"success": False, "server": best_name, "error": str(e)}
+        """Run on the least-active healthy server, rotating equal choices."""
+        candidates, weights = self._candidates(self.server_mgr.list_servers())
+        if not candidates:
+            return {"success": False, "error": "No healthy servers available"}
+        name = candidates[0]
+        result = self._execute_on(name, command, None)
+        return {
+            "success": result["success"],
+            "server": name,
+            "weight": weights[name],
+            "output": result["output"],
+            "error": result["error"],
+        }
 
     def distribute_command(
         self,
@@ -121,12 +184,34 @@ class TaskScheduler:
 
     def _execute_on(self, name, command, timeout):
         """Run one target and normalize both success and failure."""
+        if not self.health.is_available(name):
+            return {
+                "success": False,
+                "exit_code": None,
+                "output": "",
+                "error": "circuit breaker open; target skipped",
+                "skipped": True,
+            }
+
+        started = time.monotonic()
+        self._reserve(name)
         try:
             if timeout is None:
                 result = self.server_mgr.execute(name, command)
             else:
                 result = self.server_mgr.execute(name, command, timeout=timeout)
             success = result["exit_code"] == 0
+            latency = time.monotonic() - started
+            if success:
+                self.health.record_success(name, latency=latency)
+            else:
+                self.health.record_failure(
+                    name,
+                    result.get("stderr") or f"exit {result['exit_code']}",
+                    latency=latency,
+                    threshold=self.failure_threshold,
+                    cooldown=self.circuit_cooldown,
+                )
             return {
                 "success": success,
                 "exit_code": result["exit_code"],
@@ -138,13 +223,23 @@ class TaskScheduler:
             detail = str(exc).strip()
             if timed_out and timeout is not None:
                 detail = f"timed out after {timeout:g}s"
+            detail = detail or exc.__class__.__name__
+            self.health.record_failure(
+                name,
+                detail,
+                latency=time.monotonic() - started,
+                threshold=self.failure_threshold,
+                cooldown=self.circuit_cooldown,
+            )
             return {
                 "success": False,
                 "exit_code": None,
                 "output": "",
-                "error": detail or exc.__class__.__name__,
+                "error": detail,
                 "timed_out": timed_out,
             }
+        finally:
+            self._release(name)
 
     @staticmethod
     def _notify(callback, name, result):
@@ -240,29 +335,28 @@ class TaskScheduler:
         return plan
 
     def run_on_best_with_failover(self, command, max_retries=2):
-        servers = self.server_mgr.list_servers()
-        tried = set()
+        """Try healthy targets in load order until one confirms success."""
+        candidates, _ = self._candidates(self.server_mgr.list_servers())
+        if not candidates:
+            return {"success": False, "error": "No healthy servers available", "attempts": 0}
 
-        for attempt in range(max_retries + 1):
-            best_name, best_weight = self.monitor.get_best_server(servers)
-            if best_name is None:
-                return {"success": False, "error": "No servers available", "attempts": attempt}
-            if best_name in tried:
-                remaining = [s for s in servers if s not in tried]
-                if not remaining:
-                    return {"success": False, "error": "All servers tried", "attempts": attempt}
-                best_name = remaining[0]
-            tried.add(best_name)
-            try:
-                result = self.server_mgr.execute(best_name, command)
-                if result["exit_code"] == 0:
-                    return {
-                        "success": True,
-                        "server": best_name,
-                        "output": result["stdout"],
-                        "attempts": attempt + 1,
-                    }
-            except Exception:
-                continue
+        last_error = "All attempts failed"
+        attempts = 0
+        for name in candidates[: max_retries + 1]:
+            attempts += 1
+            result = self._execute_on(name, command, None)
+            if result["success"]:
+                return {
+                    "success": True,
+                    "server": name,
+                    "output": result["output"],
+                    "attempts": attempts,
+                }
+            last_error = result["error"] or last_error
 
-        return {"success": False, "error": "All attempts failed", "attempts": max_retries + 1}
+        return {
+            "success": False,
+            "server": name,
+            "error": last_error,
+            "attempts": attempts,
+        }

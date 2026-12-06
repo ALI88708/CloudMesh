@@ -664,7 +664,7 @@ class RelayServer:
             started_at = self._started_at
         uptime = int(time.monotonic() - started_at) if started_at else 0
         return {
-            "version": "5.0.0",
+            "version": "5.1.1",
             "uptime_seconds": uptime,
             "nodes": counts,
             "totals": totals,

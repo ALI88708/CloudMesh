@@ -370,6 +370,31 @@ This restores the insecure 4.x behavior. Remove the flag after every
 controller is on 5.0.0. The 4.5.0 `--require-nonce` flag has been replaced by
 this secure default.
 
+## Upgrading to 5.1.0 (load distribution)
+
+This is a backward-compatible feature release: Python, storage, node protocol,
+and CLI arguments are unchanged from 5.0.0, and no migration is required.
+
+Best-server selection now considers active work and recent failures in
+addition to resource snapshots. `cm run --best` may therefore choose a
+different server than it did in 5.0.0; this is intentional and prevents one
+high-weight host from receiving every command.
+
+After three consecutive failures, a server is circuit-broken for 60 seconds.
+The state is stored in `.server_health.json` beside the other CloudMesh state
+and is shared by subsequent CLI processes. A successful execution resets the
+streak. Inspect it with:
+
+```bash
+cm server status
+cm server status -n web-1 --json
+```
+
+Fleet commands do not contact an open circuit: its result has `success:
+false`, `skipped: true`, and an explanatory error. Use
+`run_on_best_with_failover` for single-command placement that should try the
+next healthy server automatically.
+
 ## Getting help
 
 - Security issues: follow `SECURITY.md`; do not open a public issue for a
