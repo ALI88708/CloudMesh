@@ -1,15 +1,24 @@
 import os
+import re
 import shlex
 import tempfile
 
 from cloudmesh.core.osprofile import get_profile
+
+_SAFE_PACKAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+%:@/-]{0,127}$")
+
+
+def _validate_package(package):
+    if not isinstance(package, str) or not _SAFE_PACKAGE_RE.fullmatch(package):
+        raise ValueError(f"Invalid package name: {package!r}")
+    return package
 
 
 class PackageDeployer:
     def __init__(self, server_manager):
         self.server_mgr = server_manager
         self._detect_cmds = {
-            "apt": "apt list --installed 2>/dev/null | grep -q '{pkg}' && echo installed || echo not_installed",
+            "apt": "apt list --installed 2>/dev/null | grep -qF -- '{pkg}' && echo installed || echo not_installed",
             "yum": "rpm -q {pkg} >/dev/null 2>&1 && echo installed || echo not_installed",
             "brew": "brew list {pkg} >/dev/null 2>&1 && echo installed || echo not_installed",
             "pkg": "pkg info -e {pkg} >/dev/null 2>&1 && echo installed || echo not_installed",
@@ -62,20 +71,22 @@ class PackageDeployer:
         return None
 
     def check_installed(self, server_name, package):
+        pkg = _validate_package(package)
         mgr = self._detect_package_manager(server_name)
         if mgr is None:
             return None
-        cmd = self._detect_cmds.get(mgr, "").format(pkg=package)
+        cmd = self._detect_cmds.get(mgr, "").format(pkg=pkg)
         result = self.server_mgr.execute(server_name, cmd)
         return "installed" in result.get("stdout", "")
 
     def install(self, server_name, package):
+        pkg = _validate_package(package)
         mgr = self._detect_package_manager(server_name)
         if mgr is None:
             return {"success": False, "error": "No package manager found"}
         cmd = (
             self._install_cmds.get(mgr, "")
-            .format(priv=self._privilege_cmd(server_name), pkg=package)
+            .format(priv=self._privilege_cmd(server_name), pkg=pkg)
             .strip()
         )
         result = self.server_mgr.execute(server_name, cmd)

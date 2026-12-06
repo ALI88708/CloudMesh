@@ -24,8 +24,13 @@ def _plugins_dir():
 def _plugins_index():
     p = os.path.join(_data_dir(), "plugins.json")
     if os.path.exists(p):
-        with open(p) as f:
-            return json.load(f)
+        try:
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return {k: v for k, v in data.items() if isinstance(v, dict)}
+        except (OSError, ValueError):
+            pass
     return {}
 
 def _save_index(idx):
@@ -83,24 +88,32 @@ def run_plugin(name, server_name=None):
         import warnings
         warnings.warn(_PLUGINS_WARNING, UserWarning, stacklevel=2)
         try:
-            result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=60)
-            return result.stdout.strip()
+            # nosec B602 -- operator-authored local plugin command with explicit warning.
+            result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=60)  # nosec B602
+            return (result.stdout or result.stderr or "").strip()
         except Exception as e:
             return str(e)
 
+    from pathlib import Path
     from cloudmesh.core.security import SecurityManager
     from cloudmesh.core.server import ServerManager
-    server_mgr = ServerManager(SecurityManager())
+    sec = (
+        SecurityManager(base_dir=Path(_data_dir()).parent)
+        if DATA_DIR != _INITIAL_DATA_DIR
+        else SecurityManager()
+    )
+    server_mgr = ServerManager(sec)
     known = set(server_mgr.list_servers())
     results = {}
 
     if server_name:
-        if server_name in known:
-            try:
-                res = server_mgr.execute(server_name, cmd)
-                results[server_name] = (res.get("stdout") or res.get("stderr") or "").strip()
-            except Exception as exc:
-                results[server_name] = str(exc)
+        if server_name not in known:
+            return f"Server '{server_name}' not found"
+        try:
+            res = server_mgr.execute(server_name, cmd)
+            results[server_name] = (res.get("stdout") or res.get("stderr") or "").strip()
+        except Exception as exc:
+            results[server_name] = str(exc)
     else:
         for sname in server_mgr.list_servers():
             try:
@@ -122,11 +135,17 @@ def import_plugin(filepath):
     if not os.path.exists(filepath):
         return f"File not found: {filepath}"
     try:
-        with open(filepath) as f:
+        with open(filepath, encoding="utf-8") as f:
             data = json.load(f)
+        if not isinstance(data, dict):
+            return "Import failed: plugin file must contain a JSON object"
+        imported = 0
         for name, info in data.items():
+            if not isinstance(info, dict):
+                continue
             add_plugin(name, info.get("command", ""), info.get("description", ""), info.get("targets", "all"))
-        return f"Imported {len(data)} plugins"
+            imported += 1
+        return f"Imported {imported} plugins"
     except Exception as e:
         return f"Import failed: {e}"
 
@@ -136,6 +155,6 @@ def export_plugin(name, filepath):
         return f"Plugin '{name}' not found"
     data = {name: idx[name]}
     os.makedirs(os.path.dirname(filepath) or ".", exist_ok=True)
-    with open(filepath, "w") as f:
+    with open(filepath, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
     return f"Exported to {filepath}"

@@ -94,20 +94,40 @@ def follow_log(server_name, log_file=None):
     host, user, key = srv.get("host"), srv.get("user", "root"), srv.get("key", "")
     if log_file is None:
         log_file = _default_log_path(srv)
-    cmd = f"tail -f {shlex.quote(log_file)} 2>/dev/null"
+    cmd = f"tail -n 50 {shlex.quote(log_file)} 2>/dev/null"
     try:
         from cloudmesh.core.ssh_util import build_ssh_cmd
         ssh_cmd = build_ssh_cmd(host, user, key, cmd, extra_flags=[])
         proc = subprocess.Popen(ssh_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         lines = []
-        for _ in range(50):
-            line = proc.stdout.readline()
-            if line:
+        try:
+            for _ in range(50):
+                line = proc.stdout.readline()
+                if not line:
+                    break
                 lines.append(line.strip())
-        proc.terminate()
+        finally:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            if hasattr(proc, "wait"):
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+            if proc.stdout is not self_stream_guard(proc) and hasattr(proc.stdout, "close"):
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
         return "\n".join(lines)
     except Exception as e:
         return str(e)
+
+
+def self_stream_guard(proc):
+    return proc
 
 def available_logs(server_name):
     srv = _get_server(server_name)
@@ -255,8 +275,23 @@ class LogAggregator:
         counts = {}
         total = 0
         for s in _load_sources():
-            text = get_logs(s.get("server"), s.get("path"), lines=200)
-            n = len((text or "").splitlines()) if isinstance(text, str) else 0
+            server = s.get("server")
+            path = s.get("path")
+            if server in (None, "all"):
+                n = sum(
+                    len(r.get("entries", []))
+                    for r in aggregate_logs([path], lines=200)
+                )
+            else:
+                text = get_logs(server, path, lines=200)
+                if (
+                    isinstance(text, str)
+                    and not text.startswith(f"Server '{server}' not found")
+                    and not text.startswith("Failed to read ")
+                ):
+                    n = len([ln for ln in text.splitlines() if ln.strip()])
+                else:
+                    n = 0
             counts[s.get("tag")] = n
             total += n
         lines = [f"{tag}: {n} line(s)" for tag, n in counts.items()]

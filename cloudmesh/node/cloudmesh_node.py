@@ -270,12 +270,22 @@ def _log_tripwire_breach(key_used, source_ip):
     })
     entries = entries[-200:]
     log_file.write_text(json.dumps(entries, indent=2))
+    if os.name != "nt":
+        try:
+            os.chmod(log_file, 0o600)
+        except OSError:
+            pass
 
 
 def _check_tripwire(key_used):
+    if not isinstance(key_used, str) or not key_used:
+        return False, None
     tripwires = _load_tripwire_keys()
     for name, info in tripwires.items():
-        if info.get("key") == key_used:
+        if not isinstance(info, dict):
+            continue
+        candidate = info.get("key")
+        if isinstance(candidate, str) and hmac_mod.compare_digest(candidate, key_used):
             return True, name
     return False, None
 
@@ -1404,19 +1414,25 @@ class NodeAgent:
         else:
             key = ip
             ddos = self._ddos
+        acquired = False
         try:
             allowed, reason = ddos.check_connection(key)
             if not allowed:
                 _log(f"DDoS: Rejected {key}: {reason}")
                 self._send_msg(client, {"type": "error", "message": "Rejected"})
                 return
+            acquired = True
 
             req = self._recv_msg(client)
             if req is None:
                 return
 
-            auth_key = req.get("auth", "") or ""
-            if not hmac_mod.compare_digest(auth_key, self.auth_key):
+            raw_auth = req.get("auth", "")
+            auth_key = raw_auth if isinstance(raw_auth, str) else ""
+            auth_valid = isinstance(raw_auth, str) and hmac_mod.compare_digest(
+                auth_key, self.auth_key
+            )
+            if not auth_valid:
                 _log(f"AUTH_FAIL: {key}")
                 is_banned = ddos.on_auth_failure(key)
                 is_tripwire, tripwire_name = _check_tripwire(auth_key)
@@ -1461,23 +1477,25 @@ class NodeAgent:
                 resp = {"type": "kill_job", "data": self._handle_kill_job(
                     req.get("job_id", ""))}
             elif action == "upload":
-                path = req.get("data", {}).get("path", "")
+                payload = req.get("data") if isinstance(req.get("data"), dict) else {}
+                path = payload.get("path", "")
                 safe = _safe_path(path)
                 if safe is None:
                     resp = {"type": "upload", "data": {"success": False, "message": "Access denied"}}
                 else:
                     try:
                         safe.parent.mkdir(parents=True, exist_ok=True)
-                        mode = _validate_mode(req.get("data", {}).get("mode", "w"))
+                        mode = _validate_mode(payload.get("mode", "w"))
                         if mode is None:
                             resp = {"type": "upload", "data": {"success": False, "message": "Invalid file mode"}}
                         else:
-                            _safe_open_write(safe, req.get("data", {}).get("content", ""), mode)
+                            _safe_open_write(safe, payload.get("content", ""), mode)
                             resp = {"type": "upload", "data": {"success": True, "message": f"Written to {safe}"}}
                     except Exception as e:
                         resp = {"type": "upload", "data": {"success": False, "message": str(e)}}
             elif action == "download":
-                path = req.get("data", {}).get("path", "")
+                payload = req.get("data") if isinstance(req.get("data"), dict) else {}
+                path = payload.get("path", "")
                 safe = _safe_path(path)
                 if safe is None:
                     resp = {"type": "download", "data": {"success": False, "message": "Access denied"}}
@@ -1499,7 +1517,7 @@ class NodeAgent:
                         resp = {"type": "download", "data": {"success": False, "message": str(e)}}
             elif action == "rotate_key":
                 new_key = req.get("new_key", "")
-                if not new_key or len(new_key) < 32:
+                if not isinstance(new_key, str) or len(new_key) < 32:
                     resp = {"type": "rotate_key", "data": {"success": False, "message": "Invalid new key"}}
                 else:
                     _write_auth_key(new_key)
@@ -1515,7 +1533,8 @@ class NodeAgent:
             except Exception:
                 pass
         finally:
-            ddos.release_connection(key)
+            if acquired:
+                ddos.release_connection(key)
             try:
                 client.close()
             except Exception:
@@ -1577,6 +1596,7 @@ class NodeAgent:
 
             if self.tls_cert and self.tls_key:
                 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
                 ctx.load_cert_chain(self.tls_cert, self.tls_key)
                 srv = ctx.wrap_socket(srv, server_side=True)
                 _log("TLS enabled")
@@ -1663,6 +1683,8 @@ def _is_running(pid):
     else:
         try:
             os.kill(pid, 0)
+            return True
+        except PermissionError:
             return True
         except OSError:
             return False

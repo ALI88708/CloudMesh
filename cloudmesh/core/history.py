@@ -58,7 +58,7 @@ class HistoryManager:
 
     def get_history(self, server_name, limit=100):
         csv_file = self._csv_file(server_name)
-        if not csv_file.exists():
+        if limit <= 0 or not csv_file.exists():
             return []
 
         rows = []

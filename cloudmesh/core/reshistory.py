@@ -31,8 +31,13 @@ def _history_file():
 def _load_history():
     p = _history_file()
     if os.path.exists(p):
-        with open(p) as f:
-            return json.load(f)
+        try:
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
     return {}
 
 def _save_history(data):
@@ -86,6 +91,8 @@ def show_history(server_name, metric=None, limit=20):
     history = _load_history()
     if server_name not in history:
         return f"No history for {server_name}"
+    if limit <= 0:
+        return []
 
     entries = history[server_name][-limit:]
     return entries
@@ -172,8 +179,11 @@ def auto_status():
     if not pid:
         return {"running": False, "pid": None}
     try:
-        os.kill(int(pid), 0)
-        return {"running": True, "pid": int(pid)}
+        parsed_pid = int(pid)
+        os.kill(parsed_pid, 0)
+        return {"running": True, "pid": parsed_pid}
+    except PermissionError:
+        return {"running": True, "pid": parsed_pid}
     except (OSError, ProcessLookupError, ValueError):
         try:
             os.remove(pid_file)

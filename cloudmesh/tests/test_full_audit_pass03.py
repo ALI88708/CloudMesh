@@ -355,5 +355,11 @@ def test_groups_empty_sqlite_and_private_acl_plugins_and_config_relay(monkeypatc
     cloudmesh_main.cmd_config(argparse.Namespace(action="export", output=str(out_dir)))
     assert (out_dir / ".node_relay.json").is_file()
 
-    site_html = (Path(__file__).resolve().parents[2] / "site" / "index.html").read_text(encoding="utf-8")
-    assert "<strong>301</strong> command paths" in site_html
+    repo_root = Path(__file__).resolve().parents[2]
+    readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
+    import re as _re
+    cmd_badge = _re.search(r"Commands-(\d+)", readme_text)
+    assert cmd_badge, "README.md missing Commands badge"
+    site_html = (repo_root / "site" / "index.html").read_text(encoding="utf-8")
+    assert f"<strong>{cmd_badge.group(1)}</strong> command paths" in site_html
+    assert f"all {cmd_badge.group(1)} command paths" in site_html
