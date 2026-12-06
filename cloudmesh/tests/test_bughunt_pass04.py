@@ -5,6 +5,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -151,6 +152,7 @@ def test_node_agent_malformed_auth_tripwire_and_pid_permission_error(tmp_path, m
     if os.name != "nt":
         assert stat.S_IMODE(breach_file.stat().st_mode) == 0o600
 
+    monkeypatch.setattr(cloudmesh_node.platform, "system", lambda: "Linux")
     monkeypatch.setattr(
         cloudmesh_node.os,
         "kill",
@@ -414,7 +416,11 @@ def test_webhooks_encoding_permissions_and_plugins_behavior(tmp_path, monkeypatc
     # Plugins: local stderr fallback + unknown server error + custom DATA_DIR
     pdir = tmp_path / "ws" / "data"
     monkeypatch.setattr(plugins, "DATA_DIR", str(pdir))
-    plugins.add_plugin("errplug", "python3 -c \"import sys; sys.stderr.write('warn-msg')\"", targets="local")
+    plugins.add_plugin(
+        "errplug",
+        f'"{sys.executable}" -c "import sys; sys.stderr.write(\'warn-msg\')"',
+        targets="local",
+    )
     with pytest.warns(UserWarning):
         out = plugins.run_plugin("errplug")
     assert "warn-msg" in out
