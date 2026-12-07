@@ -115,8 +115,119 @@ def get_recent_logs(server_mgr, name, log_file=None, lines=20):
         return "N/A"
 
 
+def snapshot_full_config(security, storage=None):
+    """Build a complete configuration snapshot combining ``config.json`` and SQLite.
+
+    Version 5 stores servers (and authoritative groups) in SQLite rather than
+    ``config.json``. Including them in exported snapshots and saved profiles
+    makes round-trip backup/profile workflows lossless while keeping the live
+    ``config.json`` free of ``"servers"``.
+    """
+    config = dict(security.load_config())
+    legacy_servers = config.get("servers")
+    merged_servers = dict(legacy_servers) if isinstance(legacy_servers, dict) else {}
+    if storage is None and getattr(security, "base_dir", None) is not None:
+        try:
+            from .storage import StorageManager
+
+            storage = StorageManager(security.base_dir)
+        except Exception:
+            storage = None
+    if storage is not None:
+        try:
+            for row in storage.list_servers():
+                name = row.get("name")
+                if not name:
+                    continue
+                entry = {
+                    "host": row.get("host", ""),
+                    "user": row.get("user", "root"),
+                    "port": row.get("port", 22),
+                }
+                if row.get("key_path"):
+                    entry["key_path"] = row["key_path"]
+                if row.get("password"):
+                    entry["password"] = row["password"]
+                if row.get("os_type"):
+                    entry["os_type"] = row["os_type"]
+                if row.get("status"):
+                    entry["status"] = row["status"]
+                merged_servers[name] = entry
+        except Exception:
+            pass
+        try:
+            db_groups = storage.list_groups()
+            if db_groups or "groups" not in config:
+                config["groups"] = db_groups
+        except Exception:
+            pass
+    config["servers"] = merged_servers
+    return config
+
+
+def restore_full_config(security, data, storage=None):
+    """Restore a snapshot produced by :func:`snapshot_full_config` or legacy 4.x.
+
+    Servers and groups are written to SQLite, and ``"servers"`` is stripped
+    before writing ``config.json`` so the v5 SQLite-only registry invariant
+    checked by ``cm doctor`` remains intact.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("Configuration snapshot must be a JSON object")
+    clean = dict(data)
+    servers = clean.pop("servers", None)
+    groups = clean.get("groups")
+
+    if storage is None and getattr(security, "base_dir", None) is not None:
+        try:
+            from .storage import StorageManager
+
+            storage = StorageManager(security.base_dir)
+        except Exception:
+            storage = None
+
+    security.save_config(clean)
+
+    if storage is not None and isinstance(servers, dict):
+        existing = {row["name"] for row in storage.list_servers() if row.get("name")}
+        for stale in existing - set(servers.keys()):
+            storage.remove_server(stale)
+        for name, info in servers.items():
+            if not isinstance(info, dict):
+                continue
+            if name in existing:
+                storage.remove_server(name)
+            storage.add_server(
+                name=name,
+                host=str(info.get("host", "")),
+                user=str(info.get("user", "root")),
+                port=int(info.get("port", 22) or 22),
+                key_path=info.get("key_path") or info.get("key") or None,
+                password=info.get("password") or None,
+            )
+            if info.get("os_type"):
+                storage.update_server_os_type(name, str(info["os_type"]))
+            if info.get("status"):
+                storage.update_server_status(name, str(info["status"]))
+        storage.mark_legacy_imported("servers")
+
+    if storage is not None and isinstance(groups, dict):
+        existing_groups = set(storage.list_groups().keys())
+        for stale_group in existing_groups - set(groups.keys()):
+            storage.delete_group(stale_group)
+        for group_name, members in groups.items():
+            if group_name in existing_groups:
+                storage.delete_group(group_name)
+            storage.create_group(group_name)
+            if isinstance(members, list):
+                for member in members:
+                    storage.add_to_group(group_name, str(member), "server")
+        storage.mark_legacy_imported("groups")
+    return True
+
+
 def export_config(security, filepath):
-    config = security.load_config()
+    config = snapshot_full_config(security)
     out = Path(filepath)
     out.write_text(json.dumps(config, indent=2), encoding="utf-8")
     if os.name != "nt":
@@ -129,8 +240,7 @@ def export_config(security, filepath):
 
 def import_config(security, filepath):
     data = json.loads(Path(filepath).read_text(encoding="utf-8"))
-    security.save_config(data)
-    return True
+    return restore_full_config(security, data)
 
 
 def encrypt_file(filepath, key=None):

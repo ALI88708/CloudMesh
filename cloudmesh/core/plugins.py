@@ -1,9 +1,18 @@
-import json, os, subprocess
+import json, os, re, subprocess
 from cloudmesh.core.ssh_util import run_ssh
 from cloudmesh.core.paths import data_dir
 
 _INITIAL_DATA_DIR = str(data_dir())
 DATA_DIR = _INITIAL_DATA_DIR
+_PLUGIN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def _validate_plugin_name(name):
+    if not isinstance(name, str) or not _PLUGIN_NAME.fullmatch(name):
+        raise ValueError(
+            "Plugin names may contain only letters, digits, '.', '_' and '-'"
+        )
+    return name
 
 
 def _data_dir():
@@ -58,6 +67,7 @@ def list_plugins():
     return plugins
 
 def add_plugin(name, command, description="", targets="all"):
+    _validate_plugin_name(name)
     idx = _plugins_index()
     idx[name] = {
         "command": command,
@@ -150,6 +160,7 @@ def import_plugin(filepath):
         return f"Import failed: {e}"
 
 def export_plugin(name, filepath):
+    _validate_plugin_name(name)
     idx = _plugins_index()
     if name not in idx:
         return f"Plugin '{name}' not found"

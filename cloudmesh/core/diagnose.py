@@ -82,7 +82,27 @@ class DiagnoseEngine:
         findings: List[Dict[str, Any]] = []
         targets = self._targets(names, include_local)
         for target, metrics in targets:
-            if metrics is None:
+            unreachable = (
+                metrics is None
+                or (
+                    isinstance(metrics, dict)
+                    and (
+                        "error" in metrics
+                        or (
+                            bool(metrics)
+                            and any(
+                                k in metrics
+                                for k in ("cpu_percent", "ram", "disk")
+                            )
+                            and all(
+                                metrics.get(k) is None
+                                for k in ("cpu_percent", "ram", "disk")
+                            )
+                        )
+                    )
+                )
+            )
+            if unreachable:
                 findings.append(_finding(
                     "unreachable", "warning", "connectivity", target,
                     f"{target}: metrics unavailable",

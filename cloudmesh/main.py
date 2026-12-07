@@ -1,8 +1,11 @@
 import argparse
+import math
+import re
 import sys
 import os
 import json
 import secrets
+import sqlite3
 import subprocess
 import tempfile
 import shlex
@@ -58,7 +61,8 @@ from cloudmesh.core.jobs import JobManager
 from cloudmesh.core.features import (
     ping_all, get_uptime, get_top_processes, get_disk_detail,
     get_network_info, get_logged_users, search_files, get_recent_logs,
-    export_config, import_config, encrypt_file, decrypt_file,
+    snapshot_full_config, restore_full_config,
+    encrypt_file, decrypt_file,
     network_speed_test, scan_subnet, cleanup_old, generate_report,
     create_alias, get_aliases, remove_alias, get_version,
 )
@@ -86,7 +90,7 @@ def _node_keys_file():
 
 
 COMPLETION_COMMANDS = (
-    "server monitor dashboard run plan transfer sync history deploy alerts group "
+    "server metrics monitor dashboard run plan transfer sync history deploy alerts group "
     "service compare cmdlog slice queue relay autosync interactive backup ping uptime top "
     "disk network who find logs export import encrypt decrypt speed scan cleanup report "
     "alias version doctor update status discover bench schedule notify api panic tripwire "
@@ -141,6 +145,7 @@ COMPLETION_SUBCOMMANDS = {
 COMPLETION_OPTIONS = {
     "": ("--help", "-h", "--version", "-V"),
     "test": ("--name", "-n", "--suite", "--coverage", "--help", "-h"),
+    "metrics": ("--name", "-n", "--local", "-l", "--json", "-j"),
     "monitor": ("--name", "-n", "--local", "-l", "--json", "-j"),
     "ping": ("--no-nodes", "--json", "-j"),
     "disk": ("--name", "-n", "--json", "-j"),
@@ -447,8 +452,12 @@ def cmd_plugins(args):
             table.add_row(p.get("name"), p.get("description", ""), p.get("command", "")[:50], p.get("targets", "all"))
         console.print(table)
     elif args.action == "add":
-        result = add_plugin(args.name, args.command, getattr(args, "desc", ""), getattr(args, "targets", "all"))
-        console.print(f"[green]{result}[/]")
+        try:
+            result = add_plugin(args.name, args.command, getattr(args, "desc", ""), getattr(args, "targets", "all"))
+            console.print(f"[green]{result}[/]")
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/]")
+            sys.exit(2)
     elif args.action == "remove":
         result = remove_plugin(args.name)
         console.print(f"[green]{result}[/]")
@@ -463,10 +472,15 @@ def cmd_plugins(args):
         result = import_plugin(args.file)
         console.print(f"[green]{result}[/]")
     elif args.action == "export":
-        if not hasattr(args, "output") or not args.output:
-            args.output = f"{args.name}_plugin.json"
-        result = export_plugin(args.name, args.output)
-        console.print(f"[green]{result}[/]")
+        try:
+            if not hasattr(args, "output") or not args.output:
+                safe_base = Path(str(args.name)).name
+                args.output = f"{safe_base}_plugin.json"
+            result = export_plugin(args.name, args.output)
+            console.print(f"[green]{result}[/]")
+        except (ValueError, OSError) as exc:
+            console.print(f"[red]{exc}[/]")
+            sys.exit(1)
     else:
         console.print("[red]Usage: cm plugins <action>[/]")
 
@@ -889,6 +903,12 @@ def cmd_server_add(args):
 def cmd_server_remove(args):
     security, server_mgr, _, scheduler, *_ = init_components()
     try:
+        storage = getattr(server_mgr, "storage", None)
+        if storage is not None and hasattr(storage, "backup_database") and args.name in server_mgr.list_servers():
+            try:
+                storage.backup_database()
+            except Exception:
+                pass
         server_mgr.remove_server(args.name)
         if scheduler is not None and getattr(scheduler, "health", None) is not None:
             scheduler.health.remove(args.name)
@@ -1065,80 +1085,110 @@ def cmd_monitor(args):
             _print_metrics(name, result)
 
 
+def _prom_escape_label(value):
+    """Escape a Prometheus label value per the text exposition specification."""
+    return (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace("\n", "\\n")
+        .replace('"', '\\"')
+    )
+
+
+def _prom_number(value):
+    """Normalize a metric sample value to a valid Prometheus float token."""
+    if value is None or isinstance(value, bool):
+        return "NaN"
+    if isinstance(value, (int, float)):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "+Inf" if value > 0 else "-Inf"
+        return str(value)
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return "NaN"
+    if math.isnan(parsed):
+        return "NaN"
+    if math.isinf(parsed):
+        return "+Inf" if parsed > 0 else "-Inf"
+    return str(parsed)
+
+
+def _prom_sub_metric(data, section, key):
+    if not isinstance(data, dict) or "error" in data:
+        return "NaN"
+    sub = data.get(section)
+    if not isinstance(sub, dict):
+        return "NaN"
+    return _prom_number(sub.get(key))
+
+
+def _prom_target_up(data):
+    if not isinstance(data, dict) or "error" in data or not data:
+        return 0
+    core_keys = ("cpu_percent", "ram", "disk")
+    if any(k in data for k in core_keys) and all(data.get(k) is None for k in core_keys):
+        return 0
+    return 1
+
+
 def _prometheus_exposition(payload):
     """Convert collected metrics into Prometheus text exposition format.
 
     Each metric family gets a HELP/TYPE header, then one sample per server
-    with a `server` label. A target that failed to respond emits NaN so the
-    scraper records the gap instead of silently losing the series.
+    with a properly escaped `server` label. A target that failed to respond or
+    returned None fields emits NaN (and `cloudmesh_up 0`) so Prometheus scrapers
+    never reject the exposition with a parse error.
     """
     lines = []
+    items = list((payload or {}).items())
 
     def family(name, help_text, values):
         lines.append(f"# HELP {name} {help_text}")
         lines.append(f"# TYPE {name} gauge")
-        for server, value in values.items():
-            lines.append(f'{name}{{server="{server}"}} {value}')
+        for server, value in values:
+            escaped = _prom_escape_label(server)
+            lines.append(f'{name}{{server="{escaped}"}} {value}')
 
+    family(
+        "cloudmesh_up",
+        "Whether the target responded with usable metrics (1 = up, 0 = down).",
+        [(name, _prom_target_up(data)) for name, data in items],
+    )
     family(
         "cloudmesh_cpu_percent",
         "CPU utilisation percentage per server.",
-        {
-            name: (
+        [
+            (
+                name,
                 "NaN"
-                if isinstance(data, dict) and "error" in data
-                else data.get("cpu_percent", "NaN")
+                if not isinstance(data, dict) or "error" in data
+                else _prom_number(data.get("cpu_percent")),
             )
-            for name, data in payload.items()
-        },
+            for name, data in items
+        ],
     )
     family(
         "cloudmesh_ram_used_gb",
         "RAM used in gigabytes per server.",
-        {
-            name: (
-                "NaN"
-                if isinstance(data, dict) and "error" in data
-                else (data.get("ram") or {}).get("used_gb", "NaN")
-            )
-            for name, data in payload.items()
-        },
+        [(name, _prom_sub_metric(data, "ram", "used_gb")) for name, data in items],
     )
     family(
         "cloudmesh_ram_total_gb",
         "Total RAM in gigabytes per server.",
-        {
-            name: (
-                "NaN"
-                if isinstance(data, dict) and "error" in data
-                else (data.get("ram") or {}).get("total_gb", "NaN")
-            )
-            for name, data in payload.items()
-        },
+        [(name, _prom_sub_metric(data, "ram", "total_gb")) for name, data in items],
     )
     family(
         "cloudmesh_disk_used_gb",
         "Disk used in gigabytes per server.",
-        {
-            name: (
-                "NaN"
-                if isinstance(data, dict) and "error" in data
-                else (data.get("disk") or {}).get("used_gb", "NaN")
-            )
-            for name, data in payload.items()
-        },
+        [(name, _prom_sub_metric(data, "disk", "used_gb")) for name, data in items],
     )
     family(
         "cloudmesh_disk_total_gb",
         "Total disk in gigabytes per server.",
-        {
-            name: (
-                "NaN"
-                if isinstance(data, dict) and "error" in data
-                else (data.get("disk") or {}).get("total_gb", "NaN")
-            )
-            for name, data in payload.items()
-        },
+        [(name, _prom_sub_metric(data, "disk", "total_gb")) for name, data in items],
     )
     return "\n".join(lines) + "\n"
 
@@ -1148,16 +1198,26 @@ def cmd_metrics(args):
 
     `cm metrics` is the scrape endpoint for external monitoring systems;
     `cm metrics --json` keeps the existing automation contract. `-n NAME`
-    limits the exposition to one server.
+    limits the exposition to one server, and `--local` exports local metrics.
     """
     _, server_mgr, monitor, *_ = init_components()
+    as_json = getattr(args, "as_json", False)
+    if getattr(args, "local", False):
+        payload = {"local": monitor.get_local_metrics()}
+        if as_json:
+            _print_json(payload)
+        else:
+            print(_prometheus_exposition(payload), end="")
+        return
     names = [args.name] if args.name else server_mgr.list_servers()
     if not names:
-        if getattr(args, "as_json", False):
+        if as_json:
             _print_json({})
+        else:
+            print(_prometheus_exposition({}), end="")
         return
     payload = _collect_metrics(monitor, names)
-    if getattr(args, "as_json", False):
+    if as_json:
         _print_json(payload)
         return
     print(_prometheus_exposition(payload), end="")
@@ -1794,23 +1854,43 @@ def cmd_interactive(args):
 
 
 def cmd_backup(args):
-    security, *_ = init_components()
+    security, server_mgr, *_ = init_components()
+    storage = getattr(server_mgr, "storage", None)
     if args.restore:
+        target = str(args.restore)
+        if target.lower().endswith(".db") and storage is not None:
+            cand = Path(target)
+            if not cand.is_absolute() and not cand.exists():
+                cand = storage.backups_dir / cand
+            if storage.restore_backup(str(cand)):
+                console.print(f"[green]Restored from {args.restore}[/]")
+                return
+            console.print(f"[red]Restore failed: {args.restore}[/]")
+            sys.exit(1)
         try:
             security.restore_backup(args.restore)
+            restored_cfg = security.load_config()
+            if "servers" in restored_cfg or "groups" in restored_cfg:
+                restore_full_config(security, restored_cfg, storage=storage)
             console.print(f"[green]Restored from {args.restore}[/]")
         except Exception as e:
             console.print(f"[red]Restore failed: {e}[/]")
             sys.exit(1)
     else:
-        backups = security.list_backups()
+        db_backups = []
+        if storage is not None and hasattr(storage, "list_backups"):
+            db_backups = [Path(p) for p in storage.list_backups()]
+        cfg_backups = list(security.list_backups())
+        backups = db_backups + cfg_backups
         if not backups:
             console.print("[dim]No backups found.[/]")
             return
         table = Table(title="Available Backups", box=box.ROUNDED)
         table.add_column("File", style="bold")
+        table.add_column("Type")
         for b in backups:
-            table.add_row(str(b.name))
+            kind = "SQLite DB" if b.suffix == ".db" else "Config"
+            table.add_row(str(b.name), kind)
         console.print(table)
 
 
@@ -2774,26 +2854,54 @@ def cmd_logs(args):
 
 
 def cmd_export(args):
-    security, *_ = init_components()
-    export_config(security, args.file)
-    console.print(f"[green]Config exported to {args.file}[/]")
+    security, server_mgr, *_ = init_components()
+    storage = getattr(server_mgr, "storage", None)
+    try:
+        out = Path(args.file)
+        if not out.parent.exists():
+            raise FileNotFoundError(f"Directory does not exist: {out.parent}")
+        config = snapshot_full_config(security, storage=storage)
+        out.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        if os.name != "nt":
+            try:
+                out.chmod(0o600)
+            except OSError:
+                pass
+        console.print(f"[green]Config exported to {args.file}[/]")
+    except (OSError, ValueError) as exc:
+        console.print(f"[red]Export failed: {exc}[/]")
+        sys.exit(1)
 
 
 def cmd_import(args):
-    security, *_ = init_components()
-    import_config(security, args.file)
-    console.print(f"[green]Config imported from {args.file}[/]")
+    security, server_mgr, *_ = init_components()
+    storage = getattr(server_mgr, "storage", None)
+    try:
+        data = json.loads(Path(args.file).read_text(encoding="utf-8"))
+        restore_full_config(security, data, storage=storage)
+        console.print(f"[green]Config imported from {args.file}[/]")
+    except (OSError, ValueError) as exc:
+        console.print(f"[red]Import failed: {exc}[/]")
+        sys.exit(1)
 
 
 def cmd_encrypt(args):
-    key, out = encrypt_file(args.file)
-    console.print(f"[green]Encrypted: {out}[/]")
-    console.print(f"[yellow]Key: {key.decode()}[/]")
+    try:
+        key, out = encrypt_file(args.file)
+        console.print(f"[green]Encrypted: {out}[/]")
+        console.print(f"[yellow]Key: {key.decode()}[/]")
+    except Exception as exc:
+        console.print(f"[red]Encryption failed: {exc}[/]")
+        sys.exit(1)
 
 
 def cmd_decrypt(args):
-    out = decrypt_file(args.file, args.key.encode())
-    console.print(f"[green]Decrypted: {out}[/]")
+    try:
+        out = decrypt_file(args.file, args.key.encode())
+        console.print(f"[green]Decrypted: {out}[/]")
+    except Exception as exc:
+        console.print(f"[red]Decryption failed: {exc}[/]")
+        sys.exit(1)
 
 
 def cmd_speed(args):
@@ -2825,39 +2933,42 @@ def cmd_report(args):
     keys = _load_node_keys()
     report = generate_report(server_mgr, monitor, keys)
     out = Path(args.file) if args.file else Path("cloudmesh_report.json")
-    out.write_text(json.dumps(report, indent=2))
+    try:
+        out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    except OSError as exc:
+        console.print(f"[red]Failed to write report: {exc}[/]")
+        sys.exit(1)
     console.print(f"[green]Report saved to {out}[/]")
 
 
 def cmd_alias(args):
-    """Remove, list, or create aliases, in that precedence order, and print results.
-
-    Initialize storage in the package directory. Storage initialization and
-    JSON fallback write errors propagate.
-    """
+    """Remove, list, or create aliases, in that precedence order, and print results."""
     from cloudmesh.core.storage import StorageManager
     storage = StorageManager(resolve_base_dir())
-    if args.remove:
+    if getattr(args, "remove", None):
         if remove_alias(args.remove, storage=storage):
             console.print(f"[green]Alias '{args.remove}' removed[/]")
         else:
             console.print(f"[red]Alias '{args.remove}' not found[/]")
         return
-    if args.list:
-        aliases = get_aliases(storage=storage)
-        if not aliases:
-            console.print("[dim]No aliases[/]")
+    if not getattr(args, "list", False):
+        if getattr(args, "name", None) and getattr(args, "cmd", None):
+            create_alias(args.name, args.cmd, storage=storage)
+            console.print(f"[green]Alias '{args.name}' -> '{args.cmd}'[/]")
             return
-        table = Table(title="Aliases", box=box.ROUNDED)
-        table.add_column("Alias", style="bold")
-        table.add_column("Command")
-        for name, cmd in aliases.items():
-            table.add_row(name, cmd)
-        console.print(table)
+        if getattr(args, "name", None) or getattr(args, "cmd", None):
+            console.print("[red]Both --name (-n) and --cmd (-c) are required to create an alias.[/]")
+            sys.exit(2)
+    aliases = get_aliases(storage=storage)
+    if not aliases:
+        console.print("[dim]No aliases[/]")
         return
-    if args.name and args.cmd:
-        create_alias(args.name, args.cmd, storage=storage)
-        console.print(f"[green]Alias '{args.name}' -> '{args.cmd}'[/]")
+    table = Table(title="Aliases", box=box.ROUNDED)
+    table.add_column("Alias", style="bold")
+    table.add_column("Command")
+    for name, cmd in aliases.items():
+        table.add_row(name, cmd)
+    console.print(table)
 
 
 def cmd_version(args):
@@ -3499,7 +3610,7 @@ def cmd_status(args):
     servers = _load_node_keys()
     if not servers:
         if getattr(args, "as_json", False):
-            console.print("{}")
+            _print_json({})
         else:
             console.print("[dim]No servers configured. Use `cm server add` to add one.[/]")
         return
@@ -3553,7 +3664,7 @@ def cmd_status(args):
         results[name] = entry
 
     if getattr(args, "as_json", False):
-        console.print(json.dumps(results, indent=2))
+        _print_json(results)
     else:
         console.print(table)
         online = sum(1 for v in results.values() if v["status"] == "online")
@@ -3563,33 +3674,45 @@ def cmd_status(args):
 def cmd_exec(args):
     keys = _load_node_keys()
     command = args.command
+    as_json = getattr(args, "as_json", False)
 
     if args.all_nodes:
         names = list(keys.keys())
     elif args.nodes:
-        names = [n.strip() for n in args.nodes.split(",")]
+        names = [n.strip() for n in args.nodes.split(",") if n.strip()]
     elif args.name:
         names = [args.name]
     else:
+        if as_json:
+            _print_json({"error": "Specify --name, --nodes, or --all"})
+            sys.exit(2)
         console.print("[red]Specify --name, --nodes, or --all[/]")
         return
 
     if not names:
-        console.print("[dim]No nodes configured.[/]")
+        if as_json:
+            _print_json({})
+        else:
+            console.print("[dim]No nodes configured.[/]")
         return
 
-    console.print(f"[cyan]Executing on {len(names)} node(s): {command}[/]")
+    if not as_json:
+        console.print(f"[cyan]Executing on {len(names)} node(s): {command}[/]")
 
-    import concurrent.futures
     results = {}
 
     def run_on_node(n):
         if n not in keys:
             return n, {"success": False, "error": "Node not found"}
         info = keys[n]
-        client = NodeClient.from_config(info, name=n)
-        result = client.execute(command)
-        return n, result
+        try:
+            client = NodeClient.from_config(info, name=n)
+            result = client.execute(command)
+            if not isinstance(result, dict):
+                return n, {"success": False, "error": str(result)}
+            return n, result
+        except Exception as exc:
+            return n, {"success": False, "error": str(exc)}
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(names), 10)) as pool:
         futures = {pool.submit(run_on_node, n): n for n in names}
@@ -3597,8 +3720,8 @@ def cmd_exec(args):
             name, result = future.result()
             results[name] = result
 
-    if getattr(args, "as_json", False):
-        console.print(json.dumps(results, indent=2))
+    if as_json:
+        _print_json(results)
         return
 
     table = Table(title="Execution Results", box=box.ROUNDED)
@@ -3610,7 +3733,8 @@ def cmd_exec(args):
         if res.get("success"):
             table.add_row(name, "[green]OK[/]", str(res.get("exit_code", 0)), (res.get("stdout", "") or "")[:80])
         else:
-            table.add_row(name, "[red]FAIL[/]", "-", (res.get("error", res.get("stderr", "")) or "")[:80])
+            err_msg = res.get("error") or res.get("message") or res.get("stderr") or ""
+            table.add_row(name, "[red]FAIL[/]", "-", str(err_msg)[:80])
     console.print(table)
     ok = sum(1 for r in results.values() if r.get("success"))
     console.print(f"\n[dim]{ok}/{len(results)} succeeded[/]")
@@ -3721,6 +3845,67 @@ def cmd_watch(args):
         console.print("\n[dim]Watch stopped[/]")
 
 
+_SSH_KEY_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_RESERVED_SSH_FILENAMES = {
+    "authorized_keys",
+    "authorized_keys2",
+    "known_hosts",
+    "known_hosts.old",
+    "config",
+    "environment",
+    "rc",
+}
+
+
+_SECRET_CONFIG_KEYS = frozenset(
+    {
+        "key",
+        "auth_key",
+        "admin_key",
+        "node_token",
+        "password",
+        "password_hash",
+        "salt",
+        "secret",
+        "token",
+        "bot_token",
+        "webhook_url",
+        "chat_id",
+    }
+)
+
+# Suffixes that carry a credential whatever the prefix is (`admin_key`,
+# `signing_secret`, `access_token`, ...). Checked alongside the exact set so a
+# new provider's field name cannot silently leak through `cm config show`.
+_SECRET_CONFIG_SUFFIXES = ("_key", "_secret", "_token", "_password")
+
+
+def _is_secret_config_key(name, secret_keys):
+    lowered = str(name).lower()
+    return lowered in secret_keys or lowered.endswith(_SECRET_CONFIG_SUFFIXES)
+
+
+def _redact_config_preview(value, secret_keys=_SECRET_CONFIG_KEYS):
+    """Recursively redact sensitive fields in `cm config show` output.
+
+    Redaction is by key name, so it also catches secrets nested inside
+    `.node_keys.json` and `.notify.json`. A caller can widen the set for files
+    where an innocuous-looking key carries a credential, e.g. a Slack/Discord
+    webhook whose whole URL *is* the secret.
+    """
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if v and _is_secret_config_key(k, secret_keys):
+                out[k] = "***REDACTED***"
+            else:
+                out[k] = _redact_config_preview(v, secret_keys)
+        return out
+    if isinstance(value, list):
+        return [_redact_config_preview(item, secret_keys) for item in value]
+    return value
+
+
 def cmd_keys(args):
     """Generate, list, show, deploy, or remove managed SSH keys."""
     home = Path.home()
@@ -3730,21 +3915,44 @@ def cmd_keys(args):
     def load_keys():
         if keys_file.exists():
             try:
-                return json.loads(keys_file.read_text())
+                return json.loads(keys_file.read_text(encoding="utf-8"))
             except Exception:
                 return {}
         return {}
 
     def save_keys(data):
-        keys_file.write_text(json.dumps(data, indent=2))
+        save_private_json(keys_file, data)
 
     if args.action == "generate":
         key_name = args.name or "cloudmesh_key"
+        if (
+            not isinstance(key_name, str)
+            or not _SSH_KEY_NAME.fullmatch(key_name)
+            or ".." in key_name
+            or key_name.lower() in _RESERVED_SSH_FILENAMES
+        ):
+            console.print(
+                "[red]Invalid SSH key name: use only letters, digits, '.', '_' or '-' "
+                "(and not reserved SSH filenames).[/]"
+            )
+            sys.exit(2)
+        ssh_dir.mkdir(exist_ok=True)
+        if os.name != "nt":
+            try:
+                ssh_dir.chmod(0o700)
+            except OSError:
+                pass
         key_path = ssh_dir / key_name
-        if key_path.exists() and not args.force:
+        pub_key_path = Path(f"{key_path}.pub")
+        if (key_path.exists() or pub_key_path.exists()) and not args.force:
             console.print(f"[red]Key {key_path} already exists. Use --force to overwrite.[/]")
             return
-        ssh_dir.mkdir(exist_ok=True)
+        if args.force:
+            for existing in (key_path, pub_key_path):
+                try:
+                    existing.unlink()
+                except FileNotFoundError:
+                    pass
         bits = args.bits or 4096
         console.print(f"[cyan]Generating {bits}-bit SSH key: {key_path}[/]")
         result = subprocess.run(
@@ -3767,7 +3975,7 @@ def cmd_keys(args):
         all_keys = []
         if ssh_dir.exists():
             for f in ssh_dir.iterdir():
-                if f.suffix == "" and not f.name.endswith(".pub") and f.name not in (".", ".."):
+                if f.is_file() and f.suffix == "" and not f.name.endswith(".pub") and f.name not in _RESERVED_SSH_FILENAMES:
                     try:
                         result = subprocess.run(
                             ["ssh-keygen", "-l", "-f", str(f)],
@@ -3779,41 +3987,54 @@ def cmd_keys(args):
                         pass
         if saved:
             for name, info in saved.items():
-                all_keys.append({"path": info.get("path", "?"), "info": f"[managed: {name}] bits={info.get('bits', '?')}"})
+                all_keys.append({"path": info.get("path", "?"), "info": f"(managed: {name}) bits={info.get('bits', '?')}"})
 
         if not all_keys:
             console.print("[dim]No SSH keys found in ~/.ssh[/]")
             return
-        table = Table(title="SSH Keys", box=box.ROUNDED)
-        table.add_column("Path", style="bold")
-        table.add_column("Info")
         for k in all_keys:
-            console.print(f"  {k['path']}: {k['info']}")
+            console.print(Text(f"  {k['path']}: {k['info']}"))
         console.print(f"\n[dim]{len(all_keys)} key(s) found[/]")
 
     elif args.action == "show":
         pub_path = Path(args.pub_file)
-        if not pub_path.exists():
+        if not pub_path.is_file():
             console.print(f"[red]File not found: {pub_path}[/]")
             return
-        content = pub_path.read_text().strip()
+        content = pub_path.read_text(encoding="utf-8", errors="replace").strip()
         console.print(Panel(content, title=f"Public Key: {pub_path.name}", border_style="cyan"))
 
     elif args.action == "deploy":
         _, server_mgr, *_ = init_components()
         pub_path = Path(args.pub_file)
-        if not pub_path.exists():
+        if not pub_path.is_file():
             console.print(f"[red]Public key not found: {pub_path}[/]")
             return
-        pub_content = pub_path.read_text().strip()
+        pub_content = pub_path.read_text(encoding="utf-8", errors="replace").strip()
+        if (
+            not pub_content
+            or "\n" in pub_content
+            or "\r" in pub_content
+            or "PRIVATE KEY" in pub_content
+            or not pub_content.startswith(("ssh-", "ecdsa-", "sk-"))
+        ):
+            console.print("[red]Refusing to deploy: file is not a valid single-line OpenSSH public key.[/]")
+            sys.exit(2)
         names = [args.server] if args.server else server_mgr.list_servers()
         if not names:
             console.print("[dim]No servers configured[/]")
             return
+        quoted_pub = shlex.quote(pub_content)
+        remote_cmd = (
+            "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys "
+            "&& chmod 600 ~/.ssh/authorized_keys "
+            f"&& (grep -qxF {quoted_pub} ~/.ssh/authorized_keys 2>/dev/null "
+            f"|| printf '%s\\n' {quoted_pub} >> ~/.ssh/authorized_keys)"
+        )
         console.print(f"[cyan]Deploying key to {len(names)} server(s)...[/]")
         for name in names:
             try:
-                result = server_mgr.execute(name, f"mkdir -p ~/.ssh && echo '{pub_content}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys")
+                result = server_mgr.execute(name, remote_cmd)
                 if result.get("exit_code") == 0:
                     console.print(f"  [green]{name}: Deployed[/]")
                 else:
@@ -3886,7 +4107,14 @@ def cmd_config(args):
     elif args.action == "export":
         import shutil as _sh
         out_dir = Path(args.output) if args.output else Path(f"cloudmesh_backup_{time.strftime('%Y%m%d_%H%M%S')}")
-        out_dir.mkdir(parents=True, exist_ok=True)
+        if out_dir.exists() and not out_dir.is_dir():
+            console.print(f"[red]Export target exists and is not a directory: {out_dir}[/]")
+            sys.exit(1)
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            console.print(f"[red]Cannot create export directory: {exc}[/]")
+            sys.exit(1)
         if os.name != "nt":
             try:
                 out_dir.chmod(0o700)
@@ -3897,7 +4125,13 @@ def cmd_config(args):
             if path.exists():
                 dst = out_dir / path.name
                 if path.is_file():
-                    _sh.copy2(str(path), str(dst))
+                    if name == "database":
+                        if dst.exists():
+                            dst.unlink()
+                        with sqlite3.connect(str(path)) as src_conn, sqlite3.connect(str(dst)) as dst_conn:
+                            src_conn.backup(dst_conn)
+                    else:
+                        _sh.copy2(str(path), str(dst))
                     if name in private_names and os.name != "nt":
                         try:
                             dst.chmod(0o600)
@@ -3912,15 +4146,22 @@ def cmd_config(args):
     elif args.action == "import":
         import shutil as _sh
         src_dir = Path(args.source)
-        if not src_dir.exists():
+        if not src_dir.exists() or not src_dir.is_dir():
             console.print(f"[red]Source directory not found: {src_dir}[/]")
-            return
+            sys.exit(1)
         imported = 0
         for f in src_dir.iterdir():
             for name, path in config_files.items():
                 if f.name == path.name or (path.suffix == ".json" and f.name == path.stem):
                     if f.is_file():
                         path.parent.mkdir(parents=True, exist_ok=True)
+                        if name == "database":
+                            for wal_ext in ("-wal", "-shm"):
+                                wal_file = Path(f"{path}{wal_ext}")
+                                try:
+                                    wal_file.unlink()
+                                except FileNotFoundError:
+                                    pass
                         _sh.copy2(str(f), str(path))
                         if name in private_names and os.name != "nt":
                             try:
@@ -3954,7 +4195,13 @@ def cmd_config(args):
         if path.is_file():
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-                console.print(Panel(json.dumps(data, indent=2)[:2000], title=f"Config: {name}", border_style="cyan"))
+                # A webhook's whole URL is the credential, so redact `url` only
+                # for the files that store one.
+                extra = {"url"} if name in {"webhooks", "alerts"} else frozenset()
+                safe_data = _redact_config_preview(
+                    data, _SECRET_CONFIG_KEYS | extra
+                )
+                console.print(Panel(json.dumps(safe_data, indent=2)[:2000], title=f"Config: {name}", border_style="cyan"))
             except Exception:
                 content = path.read_text(encoding="utf-8", errors="replace")[:2000]
                 console.print(Panel(content, title=f"Config: {name}", border_style="cyan"))
@@ -4051,7 +4298,9 @@ _cloudmesh() {{
     local -a commands
     commands=(
         'server:Manage servers/devices'
+        'metrics:Export Prometheus metrics'
         'monitor:Monitor resources'
+        'wait:Wait until resources drop below threshold'
         'dashboard:Show dashboard'
         'run:Run command on servers'
         'plan:Distribution plan'
@@ -4066,6 +4315,7 @@ _cloudmesh() {{
         'cmdlog:Command log'
         'slice:File distribution'
         'queue:Resource-aware node job queue'
+        'relay:Outbound TLS relay for NATed nodes'
         'autosync:Auto-sync directories'
         'interactive:Interactive mode'
         'backup:Backup management'
@@ -4118,11 +4368,16 @@ _cloudmesh() {{
         'watcher:Process watchers'
         'tunnel:SSH tunnels'
         'database:Database management'
+        'migrate:Migrate legacy JSON to SQLite'
+        'storage:Manage SQLite storage backups'
+        'drift:Detect managed configuration drift'
+        'diagnose:Smart health diagnostics'
         'node:Cloud node management'
         'exec:Execute on nodes'
         'keys:SSH key management'
         'config:Config management'
         'completions:Shell completions'
+        'test:Test connection or run test suite'
     )
     _arguments -s -S \\
         '1:command:->commands' \\
@@ -4302,25 +4557,29 @@ def cmd_schedule(args):
 
 def cmd_notify(args):
     mgr = NotifyManager()
-    if args.action == "setup-telegram":
-        mgr.setup_telegram(args.token, args.chat_id)
-        console.print("[green]Telegram configured![/]")
-        mgr.send_telegram("CloudMesh notification test!")
-        console.print("[dim]Test message sent[/]")
-    elif args.action == "setup-discord":
-        mgr.setup_discord(args.webhook)
-        console.print("[green]Discord configured![/]")
-        mgr.send_discord("CloudMesh notification test!")
-        console.print("[dim]Test message sent[/]")
-    elif args.action == "send":
-        results = mgr.notify(args.message)
-        for k, v in results.items():
-            icon = "[green]OK[/]" if v else "[red]FAIL[/]"
-            console.print(f"  {icon} {k}")
-    elif args.action == "status":
-        status = mgr.get_status()
-        for k, v in status.items():
-            console.print(f"  [bold]{k}:[/] {v}")
+    try:
+        if args.action == "setup-telegram":
+            mgr.setup_telegram(args.token, args.chat_id)
+            console.print("[green]Telegram configured![/]")
+            mgr.send_telegram("CloudMesh notification test!")
+            console.print("[dim]Test message sent[/]")
+        elif args.action == "setup-discord":
+            mgr.setup_discord(args.webhook)
+            console.print("[green]Discord configured![/]")
+            mgr.send_discord("CloudMesh notification test!")
+            console.print("[dim]Test message sent[/]")
+        elif args.action == "send":
+            results = mgr.notify(args.message)
+            for k, v in results.items():
+                icon = "[green]OK[/]" if v else "[red]FAIL[/]"
+                console.print(f"  {icon} {k}")
+        elif args.action == "status":
+            status = mgr.get_status()
+            for k, v in status.items():
+                console.print(f"  [bold]{k}:[/] {v}")
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/]")
+        sys.exit(2)
 
 
 def cmd_api(args):
@@ -4378,17 +4637,19 @@ def cmd_api(args):
 def cmd_profile(args):
     try:
         if args.action == "save":
-            security, *_ = init_components()
+            security, server_mgr, *_ = init_components()
+            storage = getattr(server_mgr, "storage", None)
             mgr = ProfileManager(security=security)
-            config = security.load_config()
+            config = snapshot_full_config(security, storage=storage)
             mgr.save_profile(args.name, config)
             console.print(f"[green]Profile '{args.name}' saved[/]")
         elif args.action == "load":
-            security, *_ = init_components()
+            security, server_mgr, *_ = init_components()
+            storage = getattr(server_mgr, "storage", None)
             mgr = ProfileManager(security=security)
             config = mgr.load_profile(args.name)
-            if config:
-                security.save_config(config)
+            if config is not None:
+                restore_full_config(security, config, storage=storage)
                 console.print(f"[green]Profile '{args.name}' loaded[/]")
             else:
                 console.print(f"[red]Profile '{args.name}' not found[/]")
@@ -4413,7 +4674,17 @@ def cmd_profile(args):
 
 def cmd_audit(args):
     _, server_mgr, *_ = init_components()
-    names = [args.name] if args.name else server_mgr.list_servers()
+    known = server_mgr.list_servers()
+    if args.name:
+        if args.name not in known:
+            console.print(f"[red]Server '{args.name}' not found.[/]")
+            sys.exit(1)
+        names = [args.name]
+    else:
+        names = known
+    if not names:
+        console.print("[dim]No servers configured.[/]")
+        return
     for name in names:
         console.print(f"[cyan]Auditing {name}...[/]")
         checks = audit_server(server_mgr, name)
@@ -4429,14 +4700,24 @@ def cmd_audit(args):
 
 def cmd_ssh(args):
     _, server_mgr, *_ = init_components()
-    if args.name in server_mgr.list_servers():
-        info = server_mgr.get_server_info(args.name)
-        cmd = quick_ssh(info["host"], info["user"], info.get("port", 22), info.get("key_path"))
-        console.print(f"[cyan]{cmd}[/]")
-        console.print("[dim]Run this command to connect[/]")
-    else:
+    try:
+        if args.name:
+            if args.name not in server_mgr.list_servers():
+                console.print(f"[red]Server '{args.name}' not found.[/]")
+                sys.exit(1)
+            info = server_mgr.get_server_info(args.name)
+            cmd = quick_ssh(info["host"], info["user"], info.get("port", 22), info.get("key_path"))
+            console.print(f"[cyan]{cmd}[/]")
+            console.print("[dim]Run this command to connect[/]")
+            return
+        if not args.host:
+            console.print("[red]Pass --name (-n) for a configured server or --host (-H) for a direct host.[/]")
+            sys.exit(2)
         cmd = quick_ssh(args.host, args.user or "root", args.port)
         console.print(f"[cyan]{cmd}[/]")
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/]")
+        sys.exit(2)
 
 
 def cmd_template(args):
@@ -5276,6 +5557,7 @@ def build_parser():
 
     met = subparsers.add_parser("metrics", help="Export Prometheus metrics")
     met.add_argument("--name", "-n")
+    met.add_argument("--local", "-l", action="store_true")
     met.add_argument("--json", "-j", action="store_true", dest="as_json")
 
     mon = subparsers.add_parser("monitor", help="Monitor resources")
@@ -5632,7 +5914,7 @@ def build_parser():
 
     als = subparsers.add_parser("alias", help="Manage command aliases")
     als.add_argument("--name", "-n")
-    als.add_argument("--cmd", help="Command to alias")
+    als.add_argument("--cmd", "-c", help="Command to alias")
     als.add_argument("--list", "-l", action="store_true")
     als.add_argument("--remove", "-r")
 
@@ -6290,6 +6572,48 @@ def build_parser():
     return parser
 
 
+def _expand_user_alias(parser, raw_argv):
+    """Expand a user-defined `cm alias` token into CLI arguments if matched.
+
+    Built-in subcommands and flags are never overridden, and cyclic alias chains
+    are bounded to at most four hops.
+    """
+    if not raw_argv or raw_argv[0].startswith("-"):
+        return None
+    known = set()
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction) and action.choices:
+            known.update(action.choices.keys())
+    if raw_argv[0] in known:
+        return None
+    try:
+        from cloudmesh.core.storage import StorageManager
+
+        aliases = get_aliases(storage=StorageManager(resolve_base_dir()))
+    except Exception:
+        return None
+    if not isinstance(aliases, dict) or raw_argv[0] not in aliases:
+        return None
+
+    current = list(raw_argv)
+    seen = set()
+    for _ in range(4):
+        head = current[0]
+        if head in known or head not in aliases or head in seen:
+            break
+        seen.add(head)
+        try:
+            tokens = shlex.split(str(aliases[head]))
+        except ValueError:
+            return None
+        if not tokens:
+            return None
+        if tokens[0] in ("cm", "cloudmesh") and len(tokens) > 1:
+            tokens = tokens[1:]
+        current = tokens + current[1:]
+    return current
+
+
 def main():
     """Parse process arguments and dispatch the selected CloudMesh command.
 
@@ -6297,7 +6621,8 @@ def main():
     raise SystemExit; command handler exceptions propagate.
     """
     parser = build_parser()
-    args = parser.parse_args()
+    expanded_argv = _expand_user_alias(parser, sys.argv[1:])
+    args = parser.parse_args(expanded_argv) if expanded_argv is not None else parser.parse_args()
     if args.cmd_name is None:
         parser.print_help()
         return

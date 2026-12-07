@@ -798,15 +798,43 @@ def audit_server(server_mgr, name):
         info = server_mgr.get_server_info(name) or {}
     except Exception:
         info = {}
-    for label, cmd in get_profile(info.get("os_type")).audit_checks():
+    audit_items = list(get_profile(info.get("os_type")).audit_checks())
+    unreachable = False
+    for label, cmd in audit_items:
+        if unreachable:
+            checks.append({"check": label, "result": "Unreachable", "risk": "unknown"})
+            continue
         try:
             r = server_mgr.execute(name, cmd)
-            output = r["stdout"].strip() if r["exit_code"] == 0 else "N/A"
+            exit_code = r.get("exit_code", -1)
+            stderr = (r.get("stderr") or "").strip()
+            if exit_code == -1 and "failed to connect" in stderr.lower():
+                unreachable = True
+                checks.append({"check": label, "result": "Unreachable", "risk": "unknown"})
+                continue
+            raw_out = (r.get("stdout") or "").strip()
+            if exit_code != 0:
+                output = "N/A"
+            elif not raw_out:
+                output = "Default (not explicitly set)"
+            else:
+                output = raw_out
+            low_out = output.lower()
             risk = "low"
-            if "root" in output.lower() and "yes" in output.lower():
+            if "root" in low_out and "yes" in low_out:
                 risk = "high"
-            elif "N/A" in output:
+            elif output == "N/A":
                 risk = "unknown"
+            elif any(
+                marker in low_out
+                for marker in (
+                    "no firewall found",
+                    "status: inactive",
+                    "not configured",
+                    "pubkeyauthentication no",
+                )
+            ):
+                risk = "medium"
             checks.append({"check": label, "result": output[:100], "risk": risk})
         except Exception:
             checks.append({"check": label, "result": "Error", "risk": "unknown"})
