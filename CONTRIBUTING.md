@@ -248,7 +248,7 @@ When you install a node agent, here is what gets placed on the remote server:
 ### Method 1: GitHub release wheel (Recommended)
 
 ```bash
-pip install https://github.com/ALI88708/CloudMesh/releases/download/v5.1.1/cloudmesh-5.1.1-py3-none-any.whl
+pip install https://github.com/ALI88708/CloudMesh/releases/download/v5.2.0/cloudmesh-5.2.0-py3-none-any.whl
 cm --help
 ```
 

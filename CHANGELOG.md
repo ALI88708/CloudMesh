@@ -4,6 +4,14 @@ All notable changes to CloudMesh are documented in this file.
 
 The format follows the [SemVer](https://semver.org/) versioning scheme implemented by **MRSX PRO**.
 
+## [5.2.0] - 2026-12-07 — Prometheus metrics export
+
+### Added
+
+- `cm metrics` exports server metrics in Prometheus text exposition format
+  with per-server CPU, RAM, and disk gauges. `-n NAME` limits output to one
+  server; `--json` returns structured data for automation.
+
 ## [5.1.1] - 2026-12-07 — Integrated audit fixes
 
 ### Fixed

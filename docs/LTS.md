@@ -4,12 +4,12 @@ CloudMesh `4.1.2` is the first published 4.x release and the supported
 Long-Term Support (LTS) artifact. This policy defines what the LTS promise
 covers, how patches are released, and what is deliberately out of scope.
 
-> **`5.1.1` is the current release, not an LTS line.** It adds least-active
+> **`5.2.0` is the current release, not an LTS line.** It adds Prometheus
 > load distribution, a persistent circuit breaker, and server-health reporting
 > on top of the 5.0.0 breaking baseline. This policy continues to cover `4.1.x`
 > only; feature work lands in `5.x`, and security fixes still go to both lines.
 >
-> **`5.1.0` remains the previous feature-line release.** It is not an LTS line
+> **`5.1.1` remains the previous feature-line release.** It is not an LTS line
 > either, and the support window below remains scoped to `4.1.x`.
 
 ## Support window
