@@ -180,6 +180,14 @@ RELAY_SOURCE="$STAGE_DIR/cloudmesh_relay.py"
 if [ -f "$RELAY_SOURCE" ]; then
     cp "$RELAY_SOURCE" "$INSTALL_DIR/cloudmesh_relay.py"
     chmod 644 "$INSTALL_DIR/cloudmesh_relay.py"
+    # The relay asks _version.py for the release it reports over the admin API.
+    # Without it the relay still starts, but falls back to a literal that has to
+    # be bumped by hand, so ship it beside the module it belongs to.
+    VERSION_SOURCE="$STAGE_DIR/_version.py"
+    if [ -f "$VERSION_SOURCE" ]; then
+        cp "$VERSION_SOURCE" "$INSTALL_DIR/_version.py"
+        chmod 644 "$INSTALL_DIR/_version.py"
+    fi
 fi
 
 # ============================================

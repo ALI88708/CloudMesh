@@ -79,6 +79,16 @@ from cloudmesh.core.advanced import (
 
 console = Console()
 
+# Errors go to stderr as well as the console: stdout stays parseable for the
+# `--json` callers, and a caller can tell a failed command from a successful one
+# by looking at the streams rather than by matching prose.
+error_console = Console(stderr=True)
+
+
+def _error(renderable):
+    """Report a failure on stderr, and on the console for interactive use."""
+    error_console.print(renderable)
+
 _INITIAL_NODE_KEYS_FILE = resolve_base_dir() / ".node_keys.json"
 NODE_KEYS_FILE = _INITIAL_NODE_KEYS_FILE
 
@@ -1926,6 +1936,23 @@ def cmd_node_gpu(args):
     console.print(table)
 
 
+def _node_error(result):
+    """Render a node transport result as one readable line.
+
+    Every `NodeClient` method returns a `{"type": "error", "message": ...}`
+    dict when the transport fails, and the job handlers used to print that dict
+    at the user verbatim.
+    """
+    if isinstance(result, dict):
+        message = result.get("message") or result.get("error")
+        if message:
+            return str(message)
+        return str(result)
+    if result is None:
+        return "no response from the node"
+    return str(result)
+
+
 def cmd_node_job(args):
     """Dispatch a node job subcommand by args.job_action.
 
@@ -1953,41 +1980,51 @@ def cmd_node_job(args):
 
     if action == "start":
         if args.name not in keys:
-            console.print(f"[red]Node '{args.name}' not found.[/]")
+            _error(f"Node '{args.name}' not found.")
             return
         info = keys[args.name]
         client = NodeClient.from_config(info, name=args.name)
         console.print(f"[cyan]Starting job on {args.name}: {args.command}[/]")
         result = client.start_job(args.command, timeout=args.timeout)
-        if result and result.get("job_id"):
+        if isinstance(result, dict) and result.get("job_id"):
             console.print(f"[green]Job started: {result['job_id']}[/]")
         else:
-            console.print(f"[red]Failed: {result}[/]")
+            console.print(f"[red]Failed to start job: {_node_error(result)}[/]")
+            sys.exit(1)
     elif action == "status":
         if args.name not in keys:
-            console.print(f"[red]Node '{args.name}' not found.[/]")
+            _error(f"Node '{args.name}' not found.")
             return
         info = keys[args.name]
         client = NodeClient.from_config(info, name=args.name)
         result = client.check_job(args.job_id)
-        if result:
-            status_color = "green" if result.get("status") == "completed" else "red" if result.get("status") in ("failed", "error") else "yellow"
-            console.print(f"Job [bold]{args.job_id}[/]: [{status_color}]{result.get('status', '?')}[/]")
+        if isinstance(result, dict) and result.get("status"):
+            status = result["status"]
+            status_color = "green" if status == "completed" else "red" if status in ("failed", "error") else "yellow"
+            console.print(f"Job [bold]{args.job_id}[/]: [{status_color}]{status}[/]")
             console.print(f"  Command: {result.get('command', '?')}")
             console.print(f"  Exit code: {result.get('exit_code', '?')}")
             if result.get("stdout"):
                 console.print(f"  stdout: {result['stdout'][:200]}")
             if result.get("stderr"):
                 console.print(f"  stderr: {result['stderr'][:200]}")
+        elif isinstance(result, dict) and result.get("error") == "Job not found":
+            # The node answered: this job genuinely does not exist.
+            console.print(f"[red]Job '{args.job_id}' not found on {args.name}.[/]")
+            sys.exit(1)
         else:
-            console.print(f"[red]Job not found[/]")
+            console.print(f"[red]Could not read job '{args.job_id}': {_node_error(result)}[/]")
+            sys.exit(1)
     elif action == "list":
         if args.name not in keys:
-            console.print(f"[red]Node '{args.name}' not found.[/]")
+            _error(f"Node '{args.name}' not found.")
             return
         info = keys[args.name]
         client = NodeClient.from_config(info, name=args.name)
         jobs = client.list_jobs()
+        if not isinstance(jobs, list):
+            console.print(f"[red]Could not list jobs: {_node_error(jobs)}[/]")
+            sys.exit(1)
         if not jobs:
             console.print("[dim]No jobs.[/]")
             return
@@ -2003,15 +2040,19 @@ def cmd_node_job(args):
         console.print(table)
     elif action == "kill":
         if args.name not in keys:
-            console.print(f"[red]Node '{args.name}' not found.[/]")
+            _error(f"Node '{args.name}' not found.")
             return
         info = keys[args.name]
         client = NodeClient.from_config(info, name=args.name)
         result = client.kill_job(args.job_id)
-        if result and result.get("success"):
+        if isinstance(result, dict) and result.get("success"):
             console.print(f"[green]{result.get('message', 'Killed')}[/]")
+        elif isinstance(result, dict) and result.get("message"):
+            console.print(f"[red]{result['message']}[/]")
+            sys.exit(1)
         else:
-            console.print(f"[red]{result}[/]")
+            console.print(f"[red]Failed to kill job '{args.job_id}': {_node_error(result)}[/]")
+            sys.exit(1)
 
 
 def cmd_task_queue(args):
@@ -2322,7 +2363,7 @@ def cmd_node_remove(args):
         _save_node_keys(keys)
         console.print(f"[green]Node '{args.name}' removed.[/]")
     else:
-        console.print(f"[red]Node '{args.name}' not found.[/]")
+        _error(f"Node '{args.name}' not found.")
 
 
 def cmd_node_list_cloud(args):
@@ -2361,7 +2402,7 @@ def cmd_node_drain(args):
     """
     keys = _load_node_keys()
     if args.name not in keys:
-        console.print(f"[red]Node '{args.name}' not found.[/]")
+        _error(f"Node '{args.name}' not found.")
         raise SystemExit(2)
     reason = getattr(args, "reason", None)
     entry = _drain_registry().drain(args.name, reason=reason)
@@ -2375,7 +2416,7 @@ def cmd_node_drain(args):
 def cmd_node_undrain(args):
     keys = _load_node_keys()
     if args.name not in keys:
-        console.print(f"[red]Node '{args.name}' not found.[/]")
+        _error(f"Node '{args.name}' not found.")
         raise SystemExit(2)
     if _drain_registry().undrain(args.name):
         console.print(f"[green]Node '{args.name}' is schedulable again.[/]")
@@ -2405,7 +2446,7 @@ def cmd_node_rotate_key(args):
 def cmd_node_test(args):
     keys = _load_node_keys()
     if args.name not in keys:
-        console.print(f"[red]Node '{args.name}' not found.[/]")
+        _error(f"Node '{args.name}' not found.")
         return
     info = keys[args.name]
     client = NodeClient.from_config(info, name=args.name)
@@ -2427,7 +2468,7 @@ def cmd_node_test(args):
 def cmd_node_info_cloud(args):
     keys = _load_node_keys()
     if args.name not in keys:
-        console.print(f"[red]Node '{args.name}' not found.[/]")
+        _error(f"Node '{args.name}' not found.")
         return
     info = keys[args.name]
     client = NodeClient.from_config(info, name=args.name)
@@ -2487,7 +2528,7 @@ def cmd_node_monitor(args):
 def cmd_node_exec(args):
     keys = _load_node_keys()
     if args.name not in keys:
-        console.print(f"[red]Node '{args.name}' not found.[/]")
+        _error(f"Node '{args.name}' not found.")
         return
     info = keys[args.name]
     client = NodeClient.from_config(info, name=args.name)
@@ -5169,7 +5210,7 @@ def cmd_trust(args):
 def cmd_job_checkpoint(args):
     keys = _load_node_keys()
     if args.name not in keys:
-        console.print(f"[red]Node '{args.name}' not found.[/]")
+        _error(f"Node '{args.name}' not found.")
         return
     info = keys[args.name]
     client = NodeClient.from_config(info, name=args.name)

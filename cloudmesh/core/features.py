@@ -490,17 +490,19 @@ def get_version():
     to be kept in step with `pyproject.toml` by hand -- which is exactly why
     `test_release_metadata.py` pins the two against each other.
 
-    Metadata import or lookup errors fall back to 5.2.0. The returned dictionary
-    has `version`, `python` (major.minor.micro), and `platform` (sys.platform).
+    The fallback lives in `cloudmesh._version`, which the agent and the relay
+    can import without pulling in this module. The returned dictionary has
+    `version`, `python` (major.minor.micro), and `platform` (sys.platform).
     """
     try:
-        from importlib.metadata import version as _pkg_version
+        from cloudmesh._version import resolve_version
+
+        ver = resolve_version()
+    except Exception:  # source checkout imported as a bare directory
         try:
-            ver = _pkg_version("cloudmesh")
+            from _version import __version__ as ver
         except Exception:
             ver = "5.2.0"
-    except Exception:
-        ver = "5.2.0"
     return {
         "version": ver,
         "python": f"{__import__('sys').version_info.major}.{__import__('sys').version_info.minor}.{__import__('sys').version_info.micro}",

@@ -27,6 +27,13 @@ venv/
 cloudmesh.db
 backups/
 
+# Runtime state the node agent writes next to its own module. `jobs/` is where
+# `cm node job start` drops job records and the agent writes its pid file, so
+# running the suite used to leave an untracked directory behind.
+cloudmesh/node/jobs/
+cloudmesh/node/cloudmesh_node.pid
+cloudmesh/node/*.log
+
 # Runtime state the CLI writes next to the package. Some of it was committed by
 # accident, so it is listed explicitly rather than left to a broad pattern.
 .secret.key

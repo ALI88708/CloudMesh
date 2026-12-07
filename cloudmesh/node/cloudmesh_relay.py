@@ -543,6 +543,29 @@ class ParkingRegistry:
             }
 
 
+def _relay_version():
+    """The CloudMesh version this relay belongs to.
+
+    The relay is deployed next to `cloudmesh_node.py`, so the agent's copy of
+    `_version.py` sits beside it. Importing it is tried first and the packaged
+    constant is the fallback, so a lone relay file still reports a version.
+    """
+    try:
+        from ._version import resolve_version
+
+        return resolve_version()
+    except Exception:
+        pass
+    try:
+        from _version import resolve_version
+
+        return resolve_version()
+    except Exception:
+        # Last resort: `cloudmesh_relay.py` deployed on its own, with no
+        # `_version.py` beside it. Bump this with pyproject.toml.
+        return "5.2.0"
+
+
 class RelayServer:
     """Outbound-only pairing server: nodes park, controllers pair, bytes flow."""
 
@@ -664,7 +687,7 @@ class RelayServer:
             started_at = self._started_at
         uptime = int(time.monotonic() - started_at) if started_at else 0
         return {
-            "version": "5.2.0",
+            "version": _relay_version(),
             "uptime_seconds": uptime,
             "nodes": counts,
             "totals": totals,
