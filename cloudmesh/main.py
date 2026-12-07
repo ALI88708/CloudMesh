@@ -1065,6 +1065,104 @@ def cmd_monitor(args):
             _print_metrics(name, result)
 
 
+def _prometheus_exposition(payload):
+    """Convert collected metrics into Prometheus text exposition format.
+
+    Each metric family gets a HELP/TYPE header, then one sample per server
+    with a `server` label. A target that failed to respond emits NaN so the
+    scraper records the gap instead of silently losing the series.
+    """
+    lines = []
+
+    def family(name, help_text, values):
+        lines.append(f"# HELP {name} {help_text}")
+        lines.append(f"# TYPE {name} gauge")
+        for server, value in values.items():
+            lines.append(f'{name}{{server="{server}"}} {value}')
+
+    family(
+        "cloudmesh_cpu_percent",
+        "CPU utilisation percentage per server.",
+        {
+            name: (
+                "NaN"
+                if isinstance(data, dict) and "error" in data
+                else data.get("cpu_percent", "NaN")
+            )
+            for name, data in payload.items()
+        },
+    )
+    family(
+        "cloudmesh_ram_used_gb",
+        "RAM used in gigabytes per server.",
+        {
+            name: (
+                "NaN"
+                if isinstance(data, dict) and "error" in data
+                else (data.get("ram") or {}).get("used_gb", "NaN")
+            )
+            for name, data in payload.items()
+        },
+    )
+    family(
+        "cloudmesh_ram_total_gb",
+        "Total RAM in gigabytes per server.",
+        {
+            name: (
+                "NaN"
+                if isinstance(data, dict) and "error" in data
+                else (data.get("ram") or {}).get("total_gb", "NaN")
+            )
+            for name, data in payload.items()
+        },
+    )
+    family(
+        "cloudmesh_disk_used_gb",
+        "Disk used in gigabytes per server.",
+        {
+            name: (
+                "NaN"
+                if isinstance(data, dict) and "error" in data
+                else (data.get("disk") or {}).get("used_gb", "NaN")
+            )
+            for name, data in payload.items()
+        },
+    )
+    family(
+        "cloudmesh_disk_total_gb",
+        "Total disk in gigabytes per server.",
+        {
+            name: (
+                "NaN"
+                if isinstance(data, dict) and "error" in data
+                else (data.get("disk") or {}).get("total_gb", "NaN")
+            )
+            for name, data in payload.items()
+        },
+    )
+    return "\n".join(lines) + "\n"
+
+
+def cmd_metrics(args):
+    """Export server metrics in Prometheus format or as JSON.
+
+    `cm metrics` is the scrape endpoint for external monitoring systems;
+    `cm metrics --json` keeps the existing automation contract. `-n NAME`
+    limits the exposition to one server.
+    """
+    _, server_mgr, monitor, *_ = init_components()
+    names = [args.name] if args.name else server_mgr.list_servers()
+    if not names:
+        if getattr(args, "as_json", False):
+            _print_json({})
+        return
+    payload = _collect_metrics(monitor, names)
+    if getattr(args, "as_json", False):
+        _print_json(payload)
+        return
+    print(_prometheus_exposition(payload), end="")
+
+
 def _collect_metrics(monitor, names, max_workers=10):
     """Fetch every target's metrics concurrently, preserving target order.
 
@@ -5176,6 +5274,10 @@ def build_parser():
     info_p = srv_sub.add_parser("info", help="Show node details")
     info_p.add_argument("--name", "-n", required=True)
 
+    met = subparsers.add_parser("metrics", help="Export Prometheus metrics")
+    met.add_argument("--name", "-n")
+    met.add_argument("--json", "-j", action="store_true", dest="as_json")
+
     mon = subparsers.add_parser("monitor", help="Monitor resources")
     mon.add_argument("--name", "-n", help="Server name")
     mon.add_argument("--local", "-l", action="store_true")
@@ -6227,6 +6329,7 @@ def main():
             "checkpoints": cmd_job_checkpoints,
         }.get(args.action, lambda _a: help_parsers["node"].print_help())(args),
         "monitor": lambda: cmd_monitor(args),
+        "metrics": lambda: cmd_metrics(args),
         "wait": lambda: cmd_wait(args),
         "mon": lambda: cmd_monitor(args),
         "dashboard": lambda: cmd_dashboard(args),
