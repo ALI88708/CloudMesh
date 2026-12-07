@@ -19,7 +19,7 @@ Monitor, manage, and distribute workloads from a single terminal.
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20BSD-blue?style=for-the-badge)](https://github.com/ALI88708/CloudMesh)
 [![Commands](https://img.shields.io/badge/Commands-303-orange?style=for-the-badge)](https://github.com/ALI88708/CloudMesh)
 [![Version](https://img.shields.io/badge/Version-5.2.0-brightgreen?style=for-the-badge)](https://github.com/ALI88708/CloudMesh/releases)
-[![Tests](https://img.shields.io/badge/Tests-1431-brightgreen?style=for-the-badge)](https://github.com/ALI88708/CloudMesh/actions)
+[![Tests](https://img.shields.io/badge/Tests-1446-brightgreen?style=for-the-badge)](https://github.com/ALI88708/CloudMesh/actions)
 [![Website](https://img.shields.io/badge/Website-GitHub%20Pages-20d7e8?style=for-the-badge)](https://ALI88708.github.io/CloudMesh/)
 [![Stars](https://img.shields.io/github/stars/ALI88708/CloudMesh?style=for-the-badge&color=yellow)](https://github.com/ALI88708/CloudMesh/stargazers)
 [![Forks](https://img.shields.io/github/forks/ALI88708/CloudMesh?style=for-the-badge&color=blue)](https://github.com/ALI88708/CloudMesh/network/members)
@@ -740,7 +740,7 @@ CloudMesh follows [Semantic Versioning](https://semver.org/):
 | `cm report` | - | Usage report |
 | `cm speed` | - | Network speed test |
 | `cm scan SUBNET` | - | Scan subnet for nodes |
-| `cm alias add -n NAME -c CMD` | - | Manage aliases |
+| `cm alias -n NAME -c CMD` | - | Manage aliases |
 | `cm version` | - | Version info |
 | `cm map` | - | Network map |
 | `cm template add -n NAME -c CMD` | - | Command templates |

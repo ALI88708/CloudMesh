@@ -1,4 +1,4 @@
-"""Prometheus metrics export for CloudMesh 5.2.1.
+"""Prometheus metrics export for CloudMesh 5.2.0.
 
 CloudMesh already collects CPU/RAM/disk per server, but external monitoring
 systems (Grafana, Alertmanager, Datadog) need a standard scrape format. These

@@ -43,6 +43,22 @@ class ResourceMonitor:
         return profile.parse_disk(raw)
 
     def get_all_metrics(self, server_name):
+        conns = getattr(self.server_mgr, "connections", None)
+        connect_fn = getattr(self.server_mgr, "connect", None)
+        if isinstance(conns, dict) and callable(connect_fn) and server_name not in conns:
+            try:
+                connected = connect_fn(server_name)
+            except Exception:
+                connected = False
+            if not connected:
+                metrics = {
+                    "cpu_percent": None,
+                    "ram": None,
+                    "disk": None,
+                    "gpu": None,
+                }
+                self._cache[server_name] = metrics
+                return metrics
         cpu = self.get_cpu(server_name)
         ram = self.get_ram(server_name)
         disk = self.get_disk(server_name)
